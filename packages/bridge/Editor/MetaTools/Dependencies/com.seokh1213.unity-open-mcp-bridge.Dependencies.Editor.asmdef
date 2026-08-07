@@ -1,0 +1,19 @@
+{
+  "name": "com.seokh1213.unity-open-mcp-bridge.Dependencies.Editor",
+  "rootNamespace": "UnityOpenMcpBridge.MetaTools",
+  "references": [
+    "com.seokh1213.unity-open-mcp-bridge.Editor",
+    "com.seokh1213.unity-open-mcp-verify.Editor"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

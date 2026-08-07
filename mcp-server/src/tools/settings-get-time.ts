@@ -1,0 +1,18 @@
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { makeTool } from "./schema-fragments.js";
+
+// M20 Plan 9 / T20.9.3 — Project Settings remainder. Read-only: TimeManager
+// snapshot (fixedDeltaTime / timeScale / maximumDeltaTime / captureFramerate).
+// Gate-free direct-response read.
+export const settingsGetTime = makeTool(
+  "unity_open_mcp_settings_get_time",
+  "Read-only: TimeManager snapshot. Reports the runtime Time values " +
+    "(timeScale, fixedDeltaTime, maximumDeltaTime, smoothDeltaTime, " +
+    "captureFramerate) plus the on-disk TimeManager.asset-backed settings " +
+    "(fixedDeltaTimeSetting, timeScaleSetting, maximumDeltaTimeSetting) when " +
+    "ProjectSettings/TimeManager.asset is present. Gate-free. Use " +
+    "settings_set_time to patch the values.",
+  {
+    properties: {},
+  },
+);

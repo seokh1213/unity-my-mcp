@@ -1,0 +1,19 @@
+{
+  "name": "com.seokh1213.unity-open-mcp-bridge",
+  "displayName": "Seokh Unity Open MCP Bridge",
+  "version": "0.9.0",
+  "unity": "2022.3",
+  "description": "Live HTTP connector for Unity Open MCP. Exposes meta-tool dispatch and GatePolicy over localhost.",
+  "author": {
+    "name": "seokh1213"
+  },
+  "keywords": [
+    "unity-open-mcp",
+    "mcp",
+    "bridge",
+    "ai"
+  ],
+  "dependencies": {
+    "com.seokh1213.unity-open-mcp-verify": "0.9.0"
+  }
+}

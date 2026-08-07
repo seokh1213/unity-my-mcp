@@ -1,0 +1,19 @@
+{
+  "name": "com.seokh1213.unity-open-mcp-ext-template.Editor.Tests",
+  "rootNamespace": "UnityOpenMcpExtensions.Template.Tests",
+  "references": [
+    "com.seokh1213.unity-open-mcp-bridge.Editor",
+    "com.seokh1213.unity-open-mcp-ext-template.Editor"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

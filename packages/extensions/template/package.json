@@ -1,0 +1,20 @@
+{
+  "name": "com.seokh1213.unity-open-mcp-ext-template",
+  "displayName": "Unity Open MCP — Extension Template",
+  "version": "0.1.0",
+  "unity": "2022.3",
+  "description": "Reference template for Unity Open MCP domain extension packs. Copy this folder, rename the package, and add typed [BridgeTool] helpers for your domain. Not intended to be installed directly.",
+  "author": {
+    "name": "seokh1213",
+    "url": "https://github.com/seokh1213/unity-my-mcp"
+  },
+  "keywords": [
+    "unity-open-mcp",
+    "mcp",
+    "extension",
+    "template"
+  ],
+  "dependencies": {
+    "com.seokh1213.unity-open-mcp-bridge": "0.9.0"
+  }
+}

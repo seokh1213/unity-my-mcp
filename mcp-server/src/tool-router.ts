@@ -1,0 +1,2977 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { Router } from "./router.js";
+import type { LiveClient } from "./live-client.js";
+import type { BatchSpawn } from "./batch-spawn.js";
+import type { BridgeEventStream } from "./event-stream.js";
+import { AssetModelCache, isCompressible, routeCompressible } from "./compressible-router.js";
+import { listAssetsOffline, findReferencesOffline, dependenciesOffline } from "./offline.js";
+import { resolveEditorLogPath, readLogTail, DEFAULT_LOG_TAIL_BYTES, detectStaleLog, detectStaleAssembly, parseLogAuthorship, compareLogAuthorship } from "./unity-log.js";
+import { summarizeProjectHealth, extractProjectHealthIssues } from "./project-health.js";
+import { buildCapabilities } from "./capabilities/build-capabilities.js";
+import { RULE_CATALOG, FIX_CATALOG } from "./capabilities/rule-catalog.js";
+import {
+  GROUP_IDS,
+  TOOL_GROUPS,
+  AUTO_ACTIVATE_GROUPS,
+  groupToTools,
+  getGroup,
+} from "./capabilities/tool-groups.js";
+import {
+  recommendGroups,
+  type Recommendation,
+  type RecommendedGroup,
+} from "./capabilities/intent-groups.js";
+import { listRules } from "./capabilities/list-rules.js";
+import { generateSkill } from "./skill/generate-skill.js";
+import { getKnownClientKeys } from "./skill/client-paths.js";
+import { ALL_TOOLS } from "./tools/index.js";
+import { lockPath, readInstanceLock, classifyInstance, isPidAlive, resolvePort, type InstanceLock } from "./instance-discovery.js";
+import { PORT_ENV_VAR } from "./constants.js";
+import { buildDoctorReport, type DoctorBridgeSignal } from "./doctor.js";
+import {
+  CAPTURABLE_OUTPUT_TOOLS,
+  OutputStore,
+} from "./output-store.js";
+import { findUnityForProject } from "./running-unity.js";
+
+// M31-optimizations Plan 1 / L14 — opt-in route-logging gate. Resolved once at
+// module load into a boolean; the per-dispatch log sites read the boolean
+// (not process.env on every call) so the hot path stays a single branch.
+// Default-off: silent in production; set UNITY_OPEN_MCP_DEBUG=1 (or pass
+// --verbose to the server) to re-enable the [unity-open-mcp] Route: trace.
+// Genuine error-path logging is unconditional and never gated by this flag.
+//
+// Exported (ROUTE_LOG_ENABLED + logRoute) so the test suite can pin both
+// halves of the L14 contract: the env-resolution semantics (via
+// resolveRouteLogEnabled, the pure helper) and the default-off posture (via
+// the captured boolean, which reflects whatever the env was at module load).
+export function resolveRouteLogEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.UNITY_OPEN_MCP_DEBUG === "1" || env.UNITY_OPEN_MCP_VERBOSE === "1";
+}
+export const ROUTE_LOG_ENABLED = resolveRouteLogEnabled();
+
+/** Log a happy-path route trace iff the opt-in env flag is set. No-op by
+ *  default so high-throughput agents do not pay a console.error per dispatch. */
+export function logRoute(message: string): void {
+  if (ROUTE_LOG_ENABLED) console.error(message);
+}
+// M31 Plan 3 — Editor fd-exhaustion auto-recovery (restart_editor) + prediction
+// (resource_pressure). Both act on the OS process, not the bridge, so they
+// share the local route classification with bridge_status.
+import {
+  killEditorProcess,
+  DEFAULT_KILL_GRACE_MS,
+  MAX_KILL_WAIT_MS,
+  type KillResult,
+} from "./editor-process-control.js";
+import {
+  countFileDescriptors,
+  computeFdHeadroom,
+  analyzeFdTrend,
+  LAUNCH_CONTEXT_CAVEAT,
+  FD_CEILING,
+  type FdCountResult,
+} from "./process-diagnostics.js";
+import {
+  listInstalledEditors,
+  fetchAvailableReleases,
+  openInstallDeepLink,
+  getInstallPath,
+  setInstallPath,
+  type AvailableReleasesResult,
+  type InstallPathResult,
+  type OpenDeepLinkResult,
+} from "./hub-control.js";
+
+/**
+ * Injectable Hub-control backend. Each method maps 1:1 to a hub_* route
+ * handler; the default implementation calls the real hub-control functions
+ * (filesystem discovery / Unity archive feed / unityhub:// deep link / Hub
+ * CLI). Tests inject a fake to avoid real subprocess + network side effects
+ * (matching how `live` / `batch` are injected via the constructor).
+ */
+export interface HubControlBackend {
+  listInstalledEditors(): ReturnType<typeof listInstalledEditors>;
+  fetchAvailableReleases(): Promise<AvailableReleasesResult>;
+  openInstallDeepLink(
+    version: string,
+    changeset?: string | null,
+  ): OpenDeepLinkResult;
+  getInstallPath(): InstallPathResult;
+  setInstallPath(path: string): ReturnType<typeof setInstallPath>;
+}
+
+/** Default Hub-control backend — calls the real hub-control functions. */
+const defaultHubBackend: HubControlBackend = {
+  listInstalledEditors: () => listInstalledEditors(),
+  fetchAvailableReleases: () => fetchAvailableReleases(),
+  openInstallDeepLink: (version, changeset) => openInstallDeepLink(version, changeset),
+  getInstallPath: () => getInstallPath(),
+  setInstallPath: (path) => setInstallPath(path),
+};
+import { BATCH_TOOL_NAMES, ALWAYS_BATCH_TOOLS } from "./batch-spawn.js";
+import type { ToolSessionState } from "./tool-session-state.js";
+import {
+  readProfileAndDetail,
+  applyPaging,
+  attachPagination,
+  foldVerifyResult,
+  parseResultBody,
+  withResultBody,
+  type OutputProfile,
+} from "./output-profile.js";
+
+export type SourceTag = "live" | "offline" | "local";
+
+export interface RouteMeta {
+  route: "live" | "batch";
+  fallbackReason?: string;
+  /**
+   * feedback-fable-04-08 §7 — present only when a `live_unavailable` batch
+   * fallback landed on `editor_instance_locked` AND a live PID holds the
+   * project. The actionable truth for the agent is "the editor is busy
+   * (TestRunner run / long import); retry later", not a lock conflict, so
+   * `fallbackReason` is rewritten to `editor_busy` and the live PID is
+   * surfaced here so the agent can correlate.
+   */
+  editorPid?: number;
+}
+
+/**
+ * Single source of truth for the `_source` tag. Every route-tagging site goes
+ * through one of the two helpers below so live / offline / local stay
+ * symmetric — a new route adding `_source` inline (the omission that slipped
+ * through before T6.1) is caught by the "no inline `_source` outside the
+ * helper" rule and grep.
+ *
+ * - {@link withSource} stamps `_source` on a body object literal (the local /
+ *   offline paths that build the JSON themselves).
+ * - {@link tagSource} stamps `_source` on an already-built {@link
+ *   CallToolResult} (the live / offline-result paths that wrap a bridge or
+ *   disk result).
+ */
+function withSource<T extends Record<string, unknown>>(
+  body: T,
+  source: SourceTag,
+): T & { _source: SourceTag } {
+  return { ...body, _source: source };
+}
+
+/**
+ * Tag a CallToolResult's JSON body with `_source` so callers switching on the
+ * field see a defined value for live-routed drill-downs (find_references /
+ * dependencies). A no-op when the first content block is not parseable JSON;
+ * preserves `isError` and other content blocks.
+ */
+function tagSource(
+  result: CallToolResult,
+  source: SourceTag,
+): CallToolResult {
+  const body = parseResultBody(result);
+  if (body === null) return result;
+  return withResultBody(result, withSource(body, source));
+}
+
+/**
+ * Build a single-block CallToolResult from a body object, tagging it with
+ * `_source`. The common shape for local/offline routes that synthesize the
+ * entire response in the MCP server (no bridge tool endpoint). Accepts the
+ * typed result shapes (ListAssetsResult, CapabilitiesResult, …) returned by
+ * the offline/local builders.
+ */
+function sourceResult(
+  body: object,
+  source: SourceTag,
+  isError = false,
+): CallToolResult {
+  const tagged = withSource(body as Record<string, unknown>, source);
+  return {
+    content: [{ type: "text", text: JSON.stringify(tagged) }],
+    isError,
+  };
+}
+
+function injectRouteMeta(
+  result: CallToolResult,
+  meta: RouteMeta,
+): CallToolResult {
+  if (result.content.length === 0) return result;
+  // M20 Plan 1 / T20.1.1 — capture_inline returns an MCP image content block
+  // followed by a text metadata block. Inject _route into whichever text block
+  // carries JSON; leave image/other blocks untouched. Fall back to the first
+  // block when it is text (the common single-block path).
+  const textIndex = result.content.findIndex(
+    (c) => c.type === "text",
+  );
+  if (textIndex < 0) return result;
+  const block = result.content[textIndex];
+  if (block.type !== "text") return result;
+  try {
+    const body = JSON.parse(block.text) as Record<string, unknown>;
+    body._route = meta;
+    const newContent = result.content.slice();
+    newContent[textIndex] = { type: "text", text: JSON.stringify(body) };
+    return { ...result, content: newContent };
+  } catch {
+    return result;
+  }
+}
+
+// ===========================================================================
+// M31-optimizations Plan 1 / H2 — single parse+stringify for the live result
+// post-processors (fold + _source + _route).
+//
+// The live find_references / dependencies paths previously chained THREE
+// CallToolResult transforms — foldFindReferencesLive → tagSource →
+// injectRouteMeta — each doing its own JSON.parse + JSON.stringify on the
+// same payload (3 cycles per call). The helpers below collapse that to ONE
+// parse and ONE stringify by operating on the parsed body object directly.
+// `transformLiveResult` is the single entry point; it parses once, applies a
+// caller-supplied body transform (fold / paging / nothing), stamps `_source`
+// and `_route`, and stringifies exactly once.
+//
+// The legacy `tagSource` / `injectRouteMeta` helpers stay for the many call
+// sites that only need ONE of the two stamps (so they incur just one
+// parse+stringify each — not the triple-cycle chain the live routes had).
+// ===========================================================================
+
+/**
+ * Apply a body-level transform pipeline to a {@link CallToolResult} in ONE
+ * parse + ONE stringify cycle. Used by the live find_references /
+ * dependencies / verify routes that previously chained
+ * fold→tagSource→injectRouteMeta (three parse+stringify cycles each).
+ *
+ * Steps:
+ *   1. Parse the first text content block ONCE.
+ *   2. Hand the parsed body to `transform` (may return null to signal "leave
+ *      the body as-is" — the error case; the transform has nothing useful to
+ *      do on an error body).
+ *   3. Stamp `_source` and `_route` on the (possibly transformed) body — also
+ *      when the transform returned null, falling back to the original body.
+ *      This preserves the pre-change chain's contract (`tagSource` +
+ *      `injectRouteMeta` always stamped a parseable body, error or not), so
+ *      error responses still carry `_source` / `_route` for agent routing.
+ *   4. Stringify ONCE into the result's first text block; preserve isError
+ *      and any other content blocks (e.g. an MCP image block).
+ *
+ * `transform` defaults to identity. When the body fails to parse, the result
+ * is returned unchanged (no stamps — there is no JSON object to stamp).
+ */
+function transformLiveResult(
+  result: CallToolResult,
+  source: SourceTag,
+  meta: RouteMeta,
+  transform?: (
+    body: Record<string, unknown>,
+  ) => Record<string, unknown> | null,
+): CallToolResult {
+  const body = parseResultBody(result);
+  // parseResultBody returns null when there is no text block OR the block is
+  // not a JSON object. In either case there is nothing to stamp — return the
+  // result verbatim, matching tagSource/injectRouteMeta's no-op behavior on
+  // an unparsable body.
+  if (body === null) return result;
+  // A null transform signals "leave the body as-is" (e.g. the fold has
+  // nothing to do on an error body). Fall through to identity so the stamps
+  // still land — matching the pre-change chain, where tagSource/injectRouteMeta
+  // stamped any parseable body regardless of an `error` field.
+  const transformed = transform ? transform(body) : body;
+  const stamped = {
+    ...(transformed ?? body),
+    _source: source,
+    _route: meta,
+  };
+  return withResultBody(result, stamped);
+}
+
+// M26 Plan 2 — local-routed error result (used by the Hub control tools for
+// missing-parameter refusals before any side effect runs). Tagged _source=local
+// because it is resolved entirely in the MCP server.
+function localError(code: string, message: string): CallToolResult {
+  return sourceResult({ error: { code, message } }, "local", true);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// M26 Plan 2 — gate-consistent envelope shape for the mutating Hub control
+// tools (install_editor / install_modules / set_install_path). These are
+// system-level ops, not project-asset mutations, so paths_hint is N/A and the
+// gate is skipped (gate.skipped=true). The shape matches MutationEnvelope so
+// agents parse it uniformly alongside bridge-routed mutating tools.
+function hubMutationEnvelope(opts: {
+  success: boolean;
+  output: unknown;
+  error: { code: string; message: string } | null;
+  nextSteps: string[];
+  isError: boolean;
+}): CallToolResult {
+  return sourceResult(
+    {
+      mutation: {
+        success: opts.success,
+        output: opts.output,
+        error: opts.error,
+      },
+      gate: {
+        mode: "off",
+        skipped: true,
+        validation: null,
+        delta: null,
+      },
+      agentNextSteps: opts.nextSteps,
+    },
+    "local",
+    opts.isError,
+  );
+}
+
+function activeGroupsEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  return sa.every((v, i) => v === sb[i]);
+}
+
+// Extract the typed /ping body from a CallToolResult's first text content.
+// Returns null on a non-text / non-JSON / non-object result so the
+// bridge_status synthesis can fall through to the "stopped" branch without
+// throwing.
+function parsePingBody(result: {
+  isError?: boolean;
+  content: Array<{ type: string; text?: string }>;
+}): {
+  connected?: boolean;
+  compiling?: boolean;
+  isPlaying?: boolean;
+  unityVersion?: string | null;
+  bridgeVersion?: string;
+  mode?: string;
+} | null {
+  const first = result.content[0];
+  if (!first || first.type !== "text" || typeof first.text !== "string") {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(first.text);
+    if (parsed && typeof parsed === "object") {
+      return parsed as {
+        connected?: boolean;
+        compiling?: boolean;
+        isPlaying?: boolean;
+        unityVersion?: string | null;
+        bridgeVersion?: string;
+        mode?: string;
+      };
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+// Compact lock summary for the bridge_status response. Mirrors the field set
+// the CLI `status` command surfaces so operators see the same pid/port/state
+// metadata regardless of how they asked.
+function summarizeBridgeStatusLock(lock: InstanceLock) {
+  return {
+    pid: lock.pid,
+    port: lock.port,
+    state: lock.state,
+    isCompiling: lock.isCompiling,
+    isPlaying: lock.isPlaying,
+    heartbeatAt: lock.heartbeatAt,
+    bridgeVersion: lock.bridgeVersion,
+    unityVersion: lock.unityVersion,
+  };
+}
+
+// ===========================================================================
+// M22 — heavy-tool result post-processors (find_references + verify tools).
+//
+// These run after the live/batch/offline hop returns. The bridge emits the full
+// result regardless of profile; we fold + page server-side so the wire shape
+// matches the profile/paging contract without a bridge change. Each returns a
+// new CallToolResult (never mutates the input); injectRouteMeta runs after to
+// append `_route`.
+// ===========================================================================
+
+/** Page the offline find_references `referencedBy` list and attach pagination. */
+function pageFindReferencesResult<T extends { referencedBy?: unknown }>(
+  result: T,
+  pageSize: number,
+  cursor: string | undefined,
+): T & { pagination: import("./output-profile.js").PaginationBlock } {
+  const referencedBy = Array.isArray(result.referencedBy) ? result.referencedBy : [];
+  const { page, block } = applyPaging(referencedBy, "find_references", { page_size: pageSize, cursor });
+  return attachPagination({ ...result, referencedBy: page }, block);
+}
+
+/**
+ * Fold + page the LIVE find_references result body. The bridge returns a flat
+ * `referencedBy` path list (no byKind/byFolder groupings, no locations); we
+ * derive the compact grouping server-side and page when requested.
+ *
+ * M31-optimizations Plan 1 / H2 — operates on a parsed body object (not a
+ * re-stringified {@link CallToolResult}) so it can be chained with
+ * {@link tagSourceBody} / {@link injectRouteMetaBody} in a single
+ * parse+stringify cycle via {@link transformLiveResult}.
+ *
+ * Returns null when the body should NOT be folded (it is not a parseable
+ * object, or it carries a top-level `error`), signalling the caller to leave
+ * the result untouched.
+ */
+function foldFindReferencesLiveBody(
+  body: Record<string, unknown>,
+  profile: OutputProfile | undefined,
+  wantPaging: boolean,
+  args: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (body.error) return null;
+
+  // Bridge shape: { referencedBy: Array<{assetPath, guid}>, totalCount, ... } —
+  // each entry is an object (FindReferencesTool emits {assetPath, guid}). Older
+  // comments assumed a flat string[]; the live bridge has never emitted that.
+  // `extractRefPath` normalizes both the object form and a legacy/defensive
+  // bare-string form so a future shape change does not crash the compact
+  // grouping (feedback-01-08-glm §3: a non-string element reached
+  // `.lastIndexOf` and hard-crashed the tool).
+  const rawList = Array.isArray(body.referencedBy) ? body.referencedBy : [];
+  const pathList = rawList.map((entry) => extractRefPath(entry));
+  const pageSize = typeof args.page_size === "number" && args.page_size > 0 ? (args.page_size as number) : 0;
+  const cursor = typeof args.cursor === "string" ? (args.cursor as string) : undefined;
+
+  if (profile === "compact") {
+    // compact: counts + byKind grouping only — drop the per-asset list.
+    const { referencedBy: _dropped, ...rest } = body;
+    void _dropped;
+    const byKind = groupLiveRefsByKind(pathList);
+    return {
+      ...rest,
+      totalCount: pathList.length,
+      byKind,
+      referencedBy: [],
+    };
+  }
+
+  // balanced / full: keep the path list (paged when requested).
+  if (pageSize > 0) {
+    const { page, block } = applyPaging(pathList, "find_references", { page_size: pageSize, cursor });
+    return attachPagination({ ...body, referencedBy: page, totalCount: pathList.length }, block);
+  }
+
+  return { ...body, referencedBy: pathList, totalCount: pathList.length };
+}
+
+/** Coerce a `referencedBy` entry to its asset path. The live bridge emits
+ *  `{assetPath, guid}` objects; accept a bare string defensively so a shape
+ *  change never reaches the string-only `.lastIndexOf` in the grouping. */
+function extractRefPath(entry: unknown): string {
+  if (typeof entry === "string") return entry;
+  if (entry && typeof entry === "object") {
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.assetPath === "string") return obj.assetPath;
+    if (typeof obj.path === "string") return obj.path;
+  }
+  return "";
+}
+
+/** Derive a byKind grouping from flat referenced paths for the live compact view. */
+function groupLiveRefsByKind(paths: string[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const path of paths) {
+    if (!path) {
+      counts.other = (counts.other ?? 0) + 1;
+      continue;
+    }
+    const dot = path.lastIndexOf(".");
+    const kind = dot > 0 ? path.slice(dot + 1).toLowerCase() : "other";
+    counts[kind] = (counts[kind] ?? 0) + 1;
+  }
+  return counts;
+}
+
+// Operator-facing "what to do next" hint for each coarse status. Kept short
+// and action-oriented so the Validation Suite can render it inline.
+function bridgeStatusNextStep(
+  status: "running" | "compiling" | "stopped" | "dead_bridge" | "unreachable",
+): string {
+  switch (status) {
+    case "running":
+      return "Bridge is ready. Proceed with live-only MCP tools.";
+    case "compiling":
+      return "Unity is compiling. Wait for the bridge to return to idle, or poll unity_open_mcp_bridge_status again.";
+    case "stopped":
+      return "Bridge listener is not reachable. Open the bridge window (Unity menu: Tools/Unity Open MCP Bridge) and ensure it is started, or launch Unity if it is not running, then call unity_open_mcp_bridge_status again to confirm.";
+    case "unreachable":
+      // M20 Plan 4-5 / T-fix-3 — distinct from "stopped": the Unity process is
+      // alive (lock PID live) but the listener did not respond. Usually a
+      // transient domain-reload window (the bridge tears down its HTTP socket
+      // for the reload duration) — retry shortly rather than treating it as a
+      // clean stop. This makes the reload-window flakiness visible instead of
+      // being masked by a clean-looking "stopped".
+      return "Bridge listener is not responding but Unity is running — likely a transient domain-reload window (the bridge tears down its HTTP socket during compiles). Wait a moment and call unity_open_mcp_bridge_status again; if it persists, call unity_open_mcp_read_compile_errors to check for a failed recompile.";
+    case "dead_bridge":
+      // M23 Plan 2 — safe-mode surfacing (feedback 2026-06-29). A dead_bridge
+      // signature (live PID + stale heartbeat) almost always means Unity is
+      // sitting in Safe Mode / showing compile errors; the generic "open the
+      // bridge window" hint was misleading. Name safe mode explicitly and
+      // point at the one channel that works in that state.
+      return "Unity is likely in Safe Mode or showing compile errors — the bridge " +
+        "assembly failed to recompile, so the HTTP listener will not return on its " +
+        "own. Call unity_open_mcp_read_compile_errors to retrieve the compiler " +
+        "errors from Editor.log, fix the cited file/line, then trigger a recompile " +
+        "(e.g. a no-op edit + focus Unity, or unity_open_mcp_compile_check once the " +
+        "source compiles). If Unity is NOT in safe mode, the bridge toolbar toggle " +
+        "may be off — open the bridge window (Unity menu: Tools/Unity Open MCP " +
+        "Bridge) and confirm it is started.";
+  }
+}
+
+// M23 Plan 2 — structured recovery hint surfaced alongside `status`. Lets
+// agents (and the Validation Suite) branch on a machine-readable signal
+// instead of scraping `nextStep` prose. `null` when the status is healthy or
+// the recovery path is just "wait/retry" (no specific tool to call). Today
+// only `dead_bridge` carries a hint; the shape is extensible so future
+// failure modes (e.g. version_mismatch) can add their own.
+interface BridgeRecoveryHint {
+  /** The tool an agent should call next to diagnose/recover. */
+  tool: string;
+  /** Why that tool — one short sentence. */
+  reason: string;
+}
+
+function bridgeStatusRecoveryHint(
+  status: "running" | "compiling" | "stopped" | "dead_bridge" | "unreachable",
+): BridgeRecoveryHint | null {
+  if (status === "dead_bridge") {
+    return {
+      tool: "unity_open_mcp_read_compile_errors",
+      reason:
+        "Unity is likely in Safe Mode / compile failure — read_compile_errors " +
+        "reads Editor.log offline (the only channel that works with the bridge " +
+        "assembly dead).",
+    };
+  }
+  return null;
+}
+
+export class ToolRouter implements Router {
+  private readonly modelCache = new AssetModelCache();
+
+  /**
+   * M28-refactoring Plan 3 (T3.2) — named-tool dispatch map. Replaces the
+   * former ~70-block `if (toolName === "...")` chain in routeCore. Each entry
+   * binds the tool name to its route-handler method. The map is built lazily on
+   * first use (the handlers are bound instance methods, so it cannot be a
+   * static field). Adding a new named-tool route is now a map entry, not a new
+   * `if` block. Tools that share a handler (validate_edit + scan_paths) or are
+   * reached via a predicate (isCompressible) are handled below the lookup — the
+   * map covers only exact-name dispatch.
+   */
+  private routeHandlers?: Map<string, (live: LiveClient, args: Record<string, unknown>) => Promise<CallToolResult>>;
+
+  private getRouteHandlers(): Map<string, (live: LiveClient, args: Record<string, unknown>) => Promise<CallToolResult>> {
+    if (this.routeHandlers) return this.routeHandlers;
+    const handlers: Map<string, (live: LiveClient, args: Record<string, unknown>) => Promise<CallToolResult>> = new Map([
+      // Offline-routed tools (resolved from disk; never hit the bridge).
+      ["unity_open_mcp_list_assets", (_l, a) => this.routeListAssets(a)],
+      ["unity_open_mcp_read_compile_errors", (_l, a) => this.routeReadCompileErrors(a)],
+      // Local-routed tools (server-only; no live/batch hop).
+      ["unity_senses_pull_events", (l, a) => this.routePullEvents(a, l)],
+      ["unity_open_mcp_capabilities", (l, a) => this.routeCapabilities(a, l)],
+      ["unity_open_mcp_list_rules", (_l, a) => this.routeListRules(a)],
+      ["unity_open_mcp_generate_skill", (_l, a) => this.routeGenerateSkill(a)],
+      ["unity_open_mcp_manage_tools", (l, a) => this.routeManageTools(a, l)],
+      ["unity_open_mcp_bridge_status", (l, a) => this.routeBridgeStatus(a, l)],
+      ["unity_open_mcp_doctor", (l) => this.routeDoctor(l)],
+      ["unity_open_mcp_output_capture", (l, a) => this.routeOutputCapture(l, a)],
+      ["unity_open_mcp_output_list", (_l, a) => this.routeOutputList(a)],
+      ["unity_open_mcp_output_read", (_l, a) => this.routeOutputRead(a)],
+      ["unity_open_mcp_output_delete", (_l, a) => this.routeOutputDelete(a)],
+      // M31 Plan 3 — Editor fd-exhaustion operator surfaces. restart_editor
+      // is the reactive kill half (acts AFTER the Editor is hung);
+      // resource_pressure is the proactive prediction half (samples fd usage
+      // BEFORE exhaustion). Both are local-routed: they act on the OS process,
+      // not the bridge, like bridge_status.
+      ["unity_open_mcp_restart_editor", (l, a) => this.routeRestartEditor(a, l)],
+      ["unity_open_mcp_resource_pressure", (_l, a) => this.routeResourcePressure(a)],
+      // Hub control tools (local-routed; system-level ops).
+      ["unity_open_mcp_hub_list_editors", () => this.routeHubListEditors()],
+      ["unity_open_mcp_hub_available_releases", () => this.routeHubAvailableReleases()],
+      ["unity_open_mcp_hub_install_editor", (_l, a) => this.routeHubInstallEditor(a)],
+      ["unity_open_mcp_hub_install_modules", (_l, a) => this.routeHubInstallModules(a)],
+      ["unity_open_mcp_hub_get_install_path", () => this.routeHubGetInstallPath()],
+      ["unity_open_mcp_hub_set_install_path", (_l, a) => this.routeHubSetInstallPath(a)],
+      // Offline-first reference tools (fall back to live when the bridge is up).
+      ["unity_open_mcp_find_references", (l, a) => this.routeFindReferences(a, l)],
+      ["unity_open_mcp_dependencies", (l, a) => this.routeDependencies(a, l)],
+      // Verify tools — share a single handler (toolName carried through).
+      ["unity_open_mcp_validate_edit", (l, a) => this.routeVerifyResult("unity_open_mcp_validate_edit", a, l)],
+      ["unity_open_mcp_scan_paths", (l, a) => this.routeVerifyResult("unity_open_mcp_scan_paths", a, l)],
+      // Scene data — output-profile + paging applied server-side.
+      ["unity_open_mcp_scene_get_data", (l, a) => this.routeSceneGetData(a, l)],
+    ]);
+    this.routeHandlers = handlers;
+    return handlers;
+  }
+
+  constructor(
+    private live: LiveClient,
+    private batch: BatchSpawn,
+    private projectPath: string,
+    private eventStream: BridgeEventStream,
+    private sessionState: ToolSessionState,
+    private onToolListChanged?: () => void | Promise<void>,
+    // M26 Plan 2 — injectable Hub-control backend. Omit in production (the
+    // default calls the real hub-control functions); tests pass a fake to
+    // avoid real subprocess + network side effects.
+    private hubBackend: HubControlBackend = defaultHubBackend,
+    // Injectable global Editor.log path for tests. Production resolves the
+    // platform path; tests keep log freshness checks inside their sandbox.
+    private globalLogPathOverride?: string,
+  ) {
+    this.outputStore = new OutputStore(projectPath);
+  }
+
+  private readonly outputStore: OutputStore;
+
+  async route(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    return this.routeCore(this.live, toolName, args);
+  }
+
+  /**
+   * M23 Plan 3 — route with a per-call live-client override. Used when a
+   * per-request `_meta.port` override targets a different bridge instance than
+   * the default. The override client bypasses shared session state (it is a
+   * fresh LiveClient aimed at the override port); all other routing logic is
+   * identical to {@link route}. When `overrideLive` is null the default client
+   * is used (identical to {@link route}).
+   */
+  async routeOverride(
+    toolName: string,
+    args: Record<string, unknown>,
+    overrideLive: LiveClient,
+  ): Promise<CallToolResult> {
+    return this.routeCore(overrideLive, toolName, args);
+  }
+
+  private async routeCore(
+    live: LiveClient,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    // Named-tool dispatch (T3.2): the handler map covers every exact-name
+    // route. The per-tool policy rationale (offline / local / hub / offline-
+    // first / verify-fold / scene-paging) lives in each routeXxx method's
+    // header comment.
+    const handler = this.getRouteHandlers().get(toolName);
+    if (handler) {
+      return handler(live, args);
+    }
+
+    // Compact drill-down reads: offline-first for text-serialized assets, fall
+    // back to live bridge for binary formats. The compressible-router handles
+    // the source selection internally.
+    if (isCompressible(toolName)) {
+      const result = await routeCompressible(
+        toolName,
+        args,
+        live,
+        this.modelCache,
+        this.projectPath,
+      );
+      return injectRouteMeta(result, { route: "live" });
+    }
+
+    const canBatch = this.batch.isBatchTool(toolName);
+    const isPing = toolName === "unity_open_mcp_ping";
+
+    // compile_check always routes to batch — even when the live bridge is up.
+    // The whole point is to spawn a FRESH Unity that recompiles from scratch;
+    // running it against a live Editor that already compiled successfully
+    // would trivially report "compile_passed" and never surface the broken
+    // state the tool exists to diagnose.
+    //
+    // Verify-family tools (scan_all / baseline_create / regression_check) are
+    // batch-only: they require the headless verify package and are NOT
+    // registered on the live bridge. Routing them live (the previous default
+    // when the bridge was up) yielded a bare `tool_not_found`. An open Editor
+    // holding the project lock surfaces as `editor_instance_locked` from the
+    // batch spawn (the expected degraded outcome — agents should read the lock
+    // code, not chase a live registration miss).
+    //
+    // validate_edit / scan_paths are intentionally excluded: those ARE
+    // registered on the live bridge and stay live-first (routeVerifyResult
+    // below handles their output-profile folding). The always-batch policy is
+    // declared once in ALWAYS_BATCH_TOOLS (tool name → reason); do not add a
+    // second pinned branch for a new always-batch tool — extend the map.
+    const alwaysBatchReason = ALWAYS_BATCH_TOOLS.get(toolName);
+    if (alwaysBatchReason !== undefined) {
+      logRoute(
+        `[unity-open-mcp] Route: ${toolName} -> batch (always-batch: ${alwaysBatchReason})`,
+      );
+      const result = await this.batch.route(toolName, args);
+      return injectRouteMeta(result, {
+        route: "batch",
+        fallbackReason: alwaysBatchReason,
+      });
+    }
+
+    if (!canBatch && !isPing) {
+      const result = await live.route(toolName, args);
+      return injectRouteMeta(result, { route: "live" });
+    }
+
+    const liveAvailable = await live.isLiveAvailable();
+
+    if (liveAvailable) {
+      logRoute(`[unity-open-mcp] Route: ${toolName} -> live`);
+      const result = await live.route(toolName, args);
+      return injectRouteMeta(result, { route: "live" });
+    }
+
+    logRoute(
+      `[unity-open-mcp] Route: ${toolName} -> batch (live bridge unavailable)`,
+    );
+
+    if (isPing) {
+      return this.batchPingResult();
+    }
+
+    const result = await this.batch.route(toolName, args);
+    // feedback-fable-04-08 §7 — when the batch fallback hit a live editor's
+    // project lock, the actionable signal is editor_busy, not live_unavailable.
+    const meta = this.rewriteEditorBusy(result, {
+      route: "batch",
+      fallbackReason: "live_unavailable",
+    });
+    return injectRouteMeta(result, meta);
+  }
+
+  private batchPingResult(): CallToolResult {
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            connected: false,
+            projectPath: this.projectPath,
+            unityVersion: "unknown",
+            bridgeVersion: "unknown",
+            mode: "batch",
+            compiling: false,
+            isPlaying: false,
+            _route: {
+              route: "batch",
+              fallbackReason: "live_unavailable",
+            },
+          }),
+        },
+      ],
+      isError: false,
+    };
+  }
+
+  /**
+   * feedback-fable-04-08 §7 — when a `live_unavailable` batch fallback lands
+   * on `editor_instance_locked`, the message describes the BATCH SPAWNER's
+   * problem ("a live editor holds the project lock, so no headless spawn"),
+   * but the agent's actionable truth is "the editor is busy (TestRunner run /
+   * long import); retry later", not a lock conflict. Detect this case by
+   * inspecting the batch result for `error.code === "editor_instance_locked"`
+   * AND confirming a live PID still holds the project (a stale lock with no
+   * live PID is a genuine lock conflict — leave it as `live_unavailable`).
+   *
+   * Returns the rewritten meta (and the result unchanged — the lock error body
+   * is real and must stay intact) so the caller stamps it via injectRouteMeta.
+   * The live PID is surfaced as `editorPid` for agent correlation. Falls
+   * through unchanged when the code differs, no live PID exists, or the body
+   * is unparseable.
+   */
+  private rewriteEditorBusy(
+    result: CallToolResult,
+    meta: RouteMeta,
+  ): RouteMeta {
+    if (meta.fallbackReason !== "live_unavailable") return meta;
+    const body = parseResultBody(result);
+    if (body === null) return meta;
+    const err = body.error;
+    const code =
+      typeof err === "object" && err !== null
+        ? (err as { code?: unknown }).code
+        : undefined;
+    if (code !== "editor_instance_locked") return meta;
+    // Confirm a live editor actually holds the project. The batch pre-spawn
+    // lock check already read the lock, but a race (the editor quit between
+    // the batch check and here) or a corrupt lock must NOT be misreported as
+    // "busy" — fall through to the generic live_unavailable in that case.
+    try {
+      const lock = readInstanceLock(this.projectPath);
+      if (!lock?.pid || !isPidAlive(lock.pid)) return meta;
+      return {
+        route: "batch",
+        fallbackReason: "editor_busy",
+        editorPid: lock.pid,
+      };
+    } catch {
+      return meta;
+    }
+  }
+
+  private async routeReadCompileErrors(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const tailBytes =
+      typeof args.tail_bytes === "number" && args.tail_bytes >= 4096
+        ? Math.min(Math.floor(args.tail_bytes), 1048576)
+        : DEFAULT_LOG_TAIL_BYTES;
+
+    // Resolve the authoritative Editor.log. Unity 6000.5+ writes a
+    // project-relative log (<project>/Logs/Editor.log); the global per-user
+    // log is stale there. resolveEditorLogPath prefers the project-relative
+    // log when it exists and falls back to the global log for older Unity.
+    //
+    // feedback-fable-31-07 §5 — when a live editor holds the project AND the
+    // resolved Editor.log looks frozen (rotated by a batch spawn that failed
+    // on the project lock), fall back to Editor-prev.log, where the live
+    // editor keeps writing. Pass the live PID from the instance lock so the
+    // resolver can make the strong-signal decision.
+    const livePid = this.resolveLiveEditorPid();
+    const resolvedLog = resolveEditorLogPath(this.projectPath, undefined, livePid, this.globalLogPathOverride);
+    const logPath = resolvedLog.path;
+    const tail = readLogTail(logPath, tailBytes);
+
+    if (tail.error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: {
+                code: "editor_log_unreadable",
+                message: `Could not read Editor.log at ${logPath}: ${tail.error}`,
+                logPath,
+              },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    if (!tail.exists) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              status: "log_not_found",
+              errorCount: 0,
+              errors: [],
+              message: `No Editor.log found at ${logPath}. The Unity Editor ` +
+                "may not have written errors yet, or it is running with a " +
+                "custom -logFile path that this tool does not resolve.",
+              logPath,
+            }),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    // Build the full health summary: CSxxxx compiler errors PLUS package /
+    // assembly-level red flags (unresolved-assembly Cecil failures, package
+    // deprecation, Package Manager errors) from the SAME log tail. The
+    // compilerErrors list is the same shape as before (kept as `errors` for
+    // backward compatibility) so existing callers do not break.
+    const health = summarizeProjectHealth(tail.content);
+    const errors = health.compilerErrors;
+
+    // specs/feedback.md 2026-07-05 — stale-log detection. When an assembly is
+    // stuck in a failed-compile state, AssetDatabase.Refresh no-ops and the
+    // log's most-recent CSxxxx block can reference on-disk source that has
+    // ALREADY been fixed. Compare each cited source file's mtime against the
+    // log's mtime; if any source file is newer, attach staleLogSuspected so
+    // the agent knows to force a recompile (reimport_package / compile_check)
+    // before trusting the errors. Only run this when there are errors to
+    // check — a clean log is by definition not stale.
+    let staleLog: ReturnType<typeof detectStaleLog> | undefined;
+    if (errors.length > 0) {
+      const stale = detectStaleLog(
+        logPath,
+        errors.map((e) => e.file),
+        this.projectPath,
+      );
+      if (stale.staleLogSuspected) staleLog = stale;
+    }
+
+    // feedback-01-08-glm §5b — stale-ASSEMBLY detection. Runs UNCONDITIONALLY
+    // (even on no_errors_found): after a C# edit, AssetDatabase.Refresh often
+    // no-ops, the DLL is never rebuilt, and the log carries no fresh CSxxxx —
+    // so a healthy signal reported against a stale assembly misleads the agent
+    // into trusting code that has not actually been rebuilt. Cross-check the
+    // newest Library/ScriptAssemblies/*.dll mtime against Assets/**/*.cs source
+    // mtimes and surface staleAssembly when any source is newer than the DLL.
+    const staleAsm = detectStaleAssembly(this.projectPath);
+
+    // feedback-04-08-opus §2 — log-authorship cross-check. A batch run of a
+    // NEWER Unity writes a log whose errors (e.g. an API deprecation that is
+    // only an error on that version) CANNOT occur in the live editor. Parse the
+    // log header's version + batch-mode + date, compare against the live bridge
+    // version, and surface a mismatch so the agent does not "fix" 31 unrelated
+    // files or refuse to continue on errors that cannot occur here. The fields
+    // are always emitted when the header was parseable (so an agent can see the
+    // log was a batch run even when versions agree); the warning hint is added
+    // only on a real mismatch or a batch-mode log.
+    const authorship = parseLogAuthorship(tail.content);
+    const liveUnityVersion = this.resolveLiveUnityVersion();
+    const authorshipCheck = compareLogAuthorship(authorship, liveUnityVersion);
+
+    // feedback-fable-04-08 §4 — downgrade the top-level status when the errors
+    // may not apply to the running editor. An agent that trusts a
+    // `compile_failed` + `unhealthy: true` headline will start "fixing" 31
+    // phantom errors from a stale / batch-authored log. When EITHER the log is
+    // stale (a cited source is newer than the log) OR a version-mismatch is
+    // detected (a different Unity wrote the log), the verdict becomes
+    // `stale_log` — the errors[] are still attached as evidence, but the
+    // headline + status make clear they MUST NOT be acted on until a genuine
+    // recompile confirms them. The raw verdict (what the log itself says) is
+    // preserved in `logVerdict` for agents that want the literal signal.
+    const logVerdict = health.unhealthy
+      ? errors.length > 0
+        ? "compile_failed"
+        : "project_unhealthy"
+      : "no_errors_found";
+    const errorsMayNotApply =
+      health.unhealthy &&
+      (!!staleLog || authorshipCheck.versionMismatch);
+    const status = errorsMayNotApply ? "stale_log" : logVerdict;
+
+    return sourceResult(
+      {
+        status,
+        // When the errors may not apply (stale log / version mismatch), the
+        // top-level verdict is downgraded to "stale_log" and unhealthy is
+        // suppressed so an agent branching on `unhealthy` does not treat
+        // phantom errors as a hard failure (feedback-fable-04-08 §4). The raw
+        // log verdict is preserved in `logVerdict` for callers that want the
+        // literal signal regardless of freshness.
+        unhealthy: errorsMayNotApply ? false : health.unhealthy,
+        headline: errorsMayNotApply
+          ? `${errors.length} error(s) in Editor.log, but the log appears ` +
+            "STALE or authored by a different Unity — these errors may NOT " +
+            "apply to the running editor. Do NOT act on them until a genuine " +
+            "recompile (unity_open_mcp_recompile_scripts) confirms them."
+          : health.headline,
+        ...(errorsMayNotApply ? { logVerdict } : {}),
+        errorCount: errors.length,
+        errors,
+        // Package / assembly issues from the same log tail. Empty when the
+        // only red flags are compiler errors (the common case).
+        issues: health.issues,
+        issueCount: health.issues.length,
+        logPath,
+        // Why this log file was chosen (feedback-fable-31-07 §5). Non-default
+        // values signal a log-rotation fallback: the live editor is writing to
+        // Editor-prev.log after a batch spawn rotated Editor.log.
+        logSource: resolvedLog.reason,
+        tailBytes: tail.bytes,
+        // Present ONLY when at least one cited source file is newer than
+        // Editor.log — the log's most-recent error block may be stale and
+        // the agent should force a recompile before trusting the errors.
+        ...(staleLog
+          ? {
+              staleLogSuspected: true,
+              staleLogHint: staleLog.hint,
+              staleLogNewerFiles: staleLog.newerFiles,
+            }
+          : {}),
+        // Present ONLY when at least one Assets/**/*.cs source is newer than
+        // the newest built DLL — the running assembly predates the latest
+        // source, so a no_errors_found signal cannot be trusted until the
+        // assembly is rebuilt (feedback-01-08-glm §5b).
+        ...(staleAsm.staleAssembly
+          ? {
+              staleAssembly: true,
+              staleAssemblyHint: staleAsm.hint,
+              staleAssemblyNewerSources: staleAsm.newerSources,
+            }
+          : {}),
+        // feedback-04-08-opus §2 — log authorship. Emitted whenever the header
+        // was parseable (the live editor's long tail usually has no header, so
+        // these stay absent in the common case). On a version mismatch the hint
+        // says the errors CANNOT all occur in the live editor; on a batch-mode
+        // log it reminds the agent the errors are from a headless run.
+        ...(authorship.logUnityVersion !== null || authorship.logBatchMode !== null
+          ? {
+              logUnityVersion: authorship.logUnityVersion,
+              liveUnityVersion: authorshipCheck.liveUnityVersion,
+              logBatchMode: authorship.logBatchMode,
+              logDate: authorship.logDate,
+              ...(authorshipCheck.hint
+                ? {
+                    logAuthorshipMismatch: authorshipCheck.versionMismatch,
+                    logAuthorshipHint: authorshipCheck.hint,
+                  }
+                : {}),
+            }
+          : {}),
+      },
+      "offline",
+    );
+  }
+
+  // Resolve the live Unity Editor PID for this project from the instance lock,
+  // or undefined when no live editor is known. Used by routeReadCompileErrors
+  // to feed the log-rotation fallback in resolveEditorLogPath
+  // (feedback-fable-31-07 §5): a frozen Editor.log + a live PID is the
+  // signature of a batch spawn that rotated the log while the live editor
+  // keeps writing to Editor-prev.log.
+  private resolveLiveEditorPid(): number | undefined {
+    if (!this.projectPath) return undefined;
+    try {
+      const lock = readInstanceLock(this.projectPath);
+      if (lock && lock.pid && isPidAlive(lock.pid)) return lock.pid;
+    } catch {
+      // Unreadable/missing lock → no live PID known.
+    }
+    return undefined;
+  }
+
+  // feedback-04-08-opus §2 — resolve the live bridge's Unity version from the
+  // instance lock, so read_compile_errors can cross-check the LOG's version
+  // header against the version of the editor that is actually running. A batch
+  // run of a NEWER Unity leaves a log whose errors cannot occur in the live
+  // editor; without this check the tool would surface them as current. Returns
+  // null when no live editor / no version recorded (the benign case — no
+  // version to compare against, so no false mismatch fires).
+  private resolveLiveUnityVersion(): string | null {
+    if (!this.projectPath) return null;
+    try {
+      const lock = readInstanceLock(this.projectPath);
+      if (lock && lock.pid && isPidAlive(lock.pid) && lock.unityVersion) {
+        return lock.unityVersion;
+      }
+    } catch {
+      // Unreadable/missing lock → no live version known.
+    }
+    return null;
+  }
+
+  private async routeListAssets(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    try {
+      const result = await listAssetsOffline({
+        folder: typeof args.folder === "string" ? args.folder : "Assets",
+        type: typeof args.type === "string" ? args.type : undefined,
+        maxPerFolder: typeof args.max_per_folder === "number" ? args.max_per_folder : 30,
+        projectRoot: this.projectPath,
+      });
+      return sourceResult(result, "offline");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        content: [
+          { type: "text", text: JSON.stringify({ error: { code: "offline_error", message } }) },
+        ],
+        isError: true,
+      };
+    }
+  }
+
+  // M13 T4.4 — drain the bridge event queue. The SSE reader is started lazily
+  // on the first call; subsequent calls return only events that arrived since
+  // the previous drain. The subscription never buffers across server restarts
+  // (a fresh subscriber id is minted per process), so a restarted MCP server
+  // begins "now" — agents that care about historical logs should still call
+  // unity_senses_read_console.
+  private async routePullEvents(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const liveAvailable = await live.isLiveAvailable();
+    if (!liveAvailable) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: {
+                code: "bridge_unavailable",
+                message:
+                  "Bridge event stream requires a live Unity Editor connection. " +
+                  "Ensure the Unity Editor is open with the Agent Bridge running. " +
+                  "The bridge port is per-project (20000 + sha256(projectPath) % 10000), not fixed — " +
+                  `if Unity is open, check the instance lock at ${lockPath(this.projectPath)} ` +
+                  `for the live port/pid, or set ${PORT_ENV_VAR}.`,
+              },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const maxEvents =
+      typeof args.max_events === "number" && args.max_events > 0
+        ? Math.min(args.max_events, 1000)
+        : 50;
+
+    const result = this.eventStream.pull(maxEvents);
+    return {
+      content: [{ type: "text", text: JSON.stringify(result) }],
+      isError: false,
+    };
+  }
+
+  private async routeCapabilities(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const kind =
+      args.kind === "tools" || args.kind === "rules" || args.kind === "fixes"
+        ? args.kind
+        : undefined;
+    const includePlanned = args.include_planned !== false;
+
+    // M18 Plan 2 / T18.2.3 — when the bridge is live, probe its compiled-
+    // state tool inventory so per-group `available` reflects whether each
+    // domain dependency compiled in (e.g. UNITY_OPEN_MCP_EXT_NAVIGATION).
+    // Capabilities stays local-route; the bridge probe is a read-only fetch
+    // that does not change the route classification.
+    let availableBridgeTools: ReadonlySet<string> | undefined;
+    const liveAvailable = await live.isLiveAvailable();
+    if (liveAvailable) {
+      const inventory = await live.listBridgeTools();
+      if (inventory) availableBridgeTools = inventory.tools;
+    }
+
+    // M20 Plan 7 / T20.7.0 — reconcile auto-activation before reporting the
+    // group catalog so the capability output reflects packages that came
+    // online since the last call. Auto-activated groups surface with
+    // `autoActivated: true` + `packageDependency` (see build-capabilities).
+    // Reuse the inventory already fetched above (no second GET /tools hop).
+    await this.reconcileAutoActivatedToolGroups(
+      availableBridgeTools ? { tools: availableBridgeTools } : null,
+    );
+
+    const result = buildCapabilities(
+      {
+        tools: ALL_TOOLS,
+        batchToolNames: BATCH_TOOL_NAMES,
+        rules: RULE_CATALOG,
+        fixes: FIX_CATALOG,
+        availableBridgeTools,
+      },
+      { kind, includePlanned },
+    );
+    return sourceResult(result, "local");
+  }
+
+  private async routeListRules(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const assetKind =
+      typeof args.asset_kind === "string" ? args.asset_kind : undefined;
+    const extension =
+      typeof args.extension === "string" ? args.extension : undefined;
+    const implementedOnly = args.implemented_only === true;
+
+    const result = listRules(
+      { rules: RULE_CATALOG, fixes: FIX_CATALOG },
+      { assetKind, extension, implementedOnly },
+    );
+    return sourceResult(result, "local");
+  }
+
+  private async routeGenerateSkill(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const write = args.write === true;
+    // include_workflow defaults to true; explicitly passing false
+    // opts out of the template+inventory merge.
+    const includeWorkflow = args.include_workflow !== false;
+    const rawClients = Array.isArray(args.clients) ? args.clients : [];
+    // Client allowlist comes from the single-source manifest at
+    // `skills/client-paths.json`. Do not add a literal union here.
+    // M31-optimizations Plan 4 / T4.4 (L6) — reuse the module-level
+    // `KNOWN_CLIENT_KEYS` singleton instead of allocating a fresh Set per
+    // call. The Set is built once on first access and re-derived only when
+    // the manifest cache is reset (tests).
+    const allowedClients = getKnownClientKeys();
+    const clients = rawClients.filter(
+      (c): c is string => typeof c === "string" && allowedClients.has(c),
+    );
+
+    const caps = buildCapabilities(
+      {
+        tools: ALL_TOOLS,
+        batchToolNames: BATCH_TOOL_NAMES,
+        rules: RULE_CATALOG,
+        fixes: FIX_CATALOG,
+      },
+      { includePlanned: false },
+    );
+
+    try {
+      const result = await generateSkill(this.projectPath, caps, {
+        write,
+        clients: clients.length > 0 ? clients : undefined,
+        includeWorkflow,
+      });
+      return sourceResult(
+        {
+          skill: result.skill,
+          project: result.project,
+          written: result.written,
+        },
+        "local",
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: { code: "skill_generation_failed", message },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+  }
+
+  // M18 Plan 2 / T18.2.2 — manage_tools routes local. Mutates the per-
+  // session tool-group visibility state (ToolSessionState) that ListTools
+  // consults to filter tools. The bridge does not see these calls — it is
+  // session-state the MCP server owns (the resolved decision in M18
+  // execution-plan.md).
+  //
+  // Compiled-state availability (whether the bridge compiled the domain in)
+  // is reported in the `available` + `availableReason` fields per group. The
+  // MCP server detects this by querying the bridge /capabilities surface
+  // when reachable; when the bridge is offline it reports `available: null`
+  // (unknown) and the agent should fall back to `unity_open_mcp_capabilities`
+  // for the authoritative compiled-state report.
+  private async routeManageTools(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const action = typeof args.action === "string" ? args.action : "";
+    const group = typeof args.group === "string" ? args.group.trim() : "";
+
+    if (action === "list_groups") {
+      return this.manageToolsListGroups(live);
+    }
+
+    // M31 Plan 2 / T31.2 — intent-driven actions. `suggest` is the read-only
+    // path (returns recommendations without changing state); `activate_for`
+    // activates the recommended set in one call. Both share the recommend
+    // engine + the per-group compiled-state availability, so an agent sees
+    // the same honesty about unavailable groups as `list_groups` (the
+    // recommendation lists them as `unavailable` with `availableReason`
+    // instead of pretending activation succeeded).
+    if (action === "suggest" || action === "activate_for") {
+      const intent =
+        typeof args.intent === "string" ? args.intent : "";
+      const tags = Array.isArray(args.tags)
+        ? args.tags.filter((t): t is string => typeof t === "string")
+        : [];
+      // Recommend against an empty input is a structured empty result, not an
+      // error — the agent gets the `list_groups` hint and can retry. This
+      // matches the spec ("unmatched intent returns a structured empty
+      // recommendation + hint to list_groups (no hallucinated groups)").
+      const rec = recommendGroups({ intent, tags });
+
+      if (action === "suggest") {
+        return this.manageToolsSuggest(rec, live);
+      }
+      return this.manageToolsActivateFor(rec, live);
+    }
+
+    if (action === "reset") {
+      const before = this.sessionState.activeGroups();
+      this.sessionState.reset();
+      await this.maybeNotifyToolListChanged(before);
+      return this.manageToolsResult({
+        reset: true,
+        activeGroups: this.sessionState.activeGroups(),
+        message:
+          "Tool-group visibility restored to the default-on groups (core + " +
+          "gate-and-verify). MCP clients that support listChanged will refresh " +
+          "ListTools automatically.",
+      });
+    }
+
+    if (action === "activate" || action === "deactivate") {
+      if (!group) {
+        return this.manageToolsError(
+          "missing_parameter",
+          `'group' is required for action '${action}'.`,
+        );
+      }
+      if (!GROUP_IDS.has(group)) {
+        return this.manageToolsError(
+          "unknown_group",
+          `Unknown group '${group}'. Valid ids: ${Array.from(GROUP_IDS)
+            .sort()
+            .join(", ")}.`,
+        );
+      }
+      const changed =
+        action === "activate"
+          ? this.sessionState.activate(group)
+          : this.sessionState.deactivate(group);
+      if (changed) {
+        await this.onToolListChanged?.();
+      }
+      return this.manageToolsResult({
+        action,
+        group,
+        changed,
+        activeGroups: this.sessionState.activeGroups(),
+        message:
+          action === "activate"
+            ? changed
+              ? `Group '${group}' activated. Its tools will appear in subsequent ListTools responses; MCP clients that support listChanged will refresh automatically.`
+              : `Group '${group}' was already active.`
+            : changed
+              ? `Group '${group}' deactivated. Its tools are now hidden from ListTools; MCP clients that support listChanged will refresh automatically.`
+              : `Group '${group}' was already inactive.`,
+      });
+    }
+
+    return this.manageToolsError(
+      "unknown_action",
+      `Unknown action '${action}'. Valid actions: list_groups, activate, ` +
+        `deactivate, reset, suggest, activate_for.`,
+    );
+  }
+
+  private async manageToolsListGroups(live: LiveClient): Promise<CallToolResult> {
+    // M20 Plan 7 / T20.7.0 — fetch the compiled-state inventory once and
+    // reuse it for both auto-activation reconciliation and compiled-state
+    // availability (two GET /tools hops → one). When the bridge is offline
+    // both paths degrade gracefully (no auto-activation; availability=null).
+    const liveAvailable = await live.isLiveAvailable();
+    const inventory = liveAvailable
+      ? await live.listBridgeTools()
+      : null;
+    // Reconcile auto-activation first so the listed active set reflects
+    // packages that came online since the last call.
+    await this.reconcileAutoActivatedToolGroups(
+      inventory ? { tools: inventory.tools } : null,
+    );
+    const groupsList = groupToTools();
+    const compiledAvailability = this.computeCompiledAvailability(
+      inventory,
+      groupsList,
+    );
+
+    const groups = TOOL_GROUPS.map((g) => {
+      const tools = groupsList[g.id] ?? [];
+      const availability = compiledAvailability.get(g.id);
+      return {
+        id: g.id,
+        description: g.description,
+        active: this.sessionState.isGroupActive(g.id),
+        // M20 Plan 7 / T20.7.0 — why the group is active (default / manual /
+        // auto). `null` when the group is not active. Lets an agent learn
+        // that a group is visible because its package is installed, not
+        // because the operator opted in.
+        activationSource: this.sessionState.activationSource(g.id),
+        autoActivated: this.sessionState.activationSource(g.id) === "auto",
+        defaultEnabled: g.defaultEnabled,
+        // Compiled-state availability of the domain dependency. `true` for
+        // groups without a domainDefine (always compiled in); `false` /
+        // `null` (unknown — bridge offline) otherwise. Session activation
+        // is independent: an agent can activate a group whose dependency is
+        // missing; the tools will appear in ListTools but error at call
+        // time. capabilities is the authoritative compiled-state source.
+        available: availability?.available ?? null,
+        availableReason: availability?.reason ?? null,
+        unityPackage: g.unityPackage ?? null,
+        packageDependency: g.unityPackage ?? null,
+        toolCount: tools.length,
+        tools,
+      };
+    });
+
+    return sourceResult(
+      {
+        groups,
+        activeGroups: this.sessionState.activeGroups(),
+        note:
+          "Activate a group to add its tools to your ListTools surface; " +
+          "deactivate to hide them. State is per-session and ephemeral — " +
+          "it resets to the default-on groups (core + gate-and-verify) when " +
+          "the MCP server restarts. Compiled-state availability (the " +
+          "`available` field) reflects whether the Unity domain dependency is " +
+          "compiled in; use unity_open_mcp_capabilities for the authoritative " +
+          "compiled-state report.",
+      },
+      "local",
+    );
+  }
+
+  // M31 Plan 2 / T31.2 — `suggest` handler. Read-only: returns the
+  // recommendation with per-group compiled-state availability so the agent
+  // sees the same honesty as `list_groups` (a recommended group whose domain
+  // dependency is missing surfaces with `unavailable: true` +
+  // `availableReason`, never as a silent success). Reconciles auto-activation
+  // first so the `alreadyActive` flags reflect packages that came online.
+  private async manageToolsSuggest(
+    rec: Recommendation,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const inventory = await this.fetchInventoryAndReconcile(live);
+    const compiledAvailability = this.computeCompiledAvailability(
+      inventory,
+      groupToTools(),
+    );
+
+    const groups = rec.groups.map((g) =>
+      this.augmentRecommendation(g, compiledAvailability),
+    );
+
+    return sourceResult(
+      {
+        action: "suggest",
+        intent: rec,
+        groups,
+        activeGroups: this.sessionState.activeGroups(),
+        // `empty` surfaces at the top level too so agents branching on a
+        // miss don't have to dig into `intent.empty`.
+        empty: rec.empty,
+        ...(rec.empty ? { hint: rec.hint } : {}),
+        note:
+          "Read-only recommendation. Pass the same intent/tags to " +
+          "action=\"activate_for\" to activate the recommended groups in one " +
+          "call, or activate individual ids with action=\"activate\".",
+      },
+      "local",
+    );
+  }
+
+  // M31 Plan 2 / T31.2 — `activate_for` handler. Activates the recommended
+  // set (union with the current active groups — never deactivates anything).
+  // `unavailable` recommended groups are reported honestly: today's session
+  // model lets an agent activate a group whose domain dependency is missing
+  // (the tools appear in ListTools but error at call time), so we DO activate
+  // them but the response calls out the gap via `unavailable` + the standard
+  // `availableReason`. Emits `notifications/tools/list_changed` exactly once
+  // when the visible set changed (idempotent when already active).
+  private async manageToolsActivateFor(
+    rec: Recommendation,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const inventory = await this.fetchInventoryAndReconcile(live);
+    const compiledAvailability = this.computeCompiledAvailability(
+      inventory,
+      groupToTools(),
+    );
+
+    const before = this.sessionState.activeGroups();
+    const activated: string[] = [];
+    const skipped: string[] = [];
+    const unavailable: Array<{ id: string; reason: string | null }> = [];
+    for (const g of rec.groups) {
+      const changed = this.sessionState.activate(g.id);
+      if (changed) {
+        activated.push(g.id);
+      } else {
+        skipped.push(g.id);
+      }
+      const avail = compiledAvailability.get(g.id);
+      if (avail && (avail.available === false || avail.available === null)) {
+        unavailable.push({ id: g.id, reason: avail.reason });
+      }
+    }
+    await this.maybeNotifyToolListChanged(before);
+
+    const groups = rec.groups.map((g) =>
+      this.augmentRecommendation(g, compiledAvailability),
+    );
+
+    const anyChange = activated.length > 0;
+    const message = rec.empty
+      ? rec.hint
+      : anyChange
+        ? `Activated ${activated.length} group(s) for the intent: ` +
+          `${activated.join(", ")}. MCP clients that support listChanged ` +
+          `will refresh ListTools automatically.`
+        : `All recommended groups were already active.`;
+
+    return sourceResult(
+      {
+        action: "activate_for",
+        intent: rec,
+        groups,
+        activated,
+        skipped,
+        unavailable,
+        activeGroups: this.sessionState.activeGroups(),
+        changed: anyChange,
+        empty: rec.empty,
+        message,
+        ...(unavailable.length > 0
+          ? {
+              unavailableNote:
+                "One or more recommended groups have a missing Unity domain " +
+                "dependency — their tools will appear in ListTools but error " +
+                "at call time. Use unity_open_mcp_capabilities for the " +
+                "authoritative compiled-state report, or install the cited " +
+                "Unity package and reconcile via list_groups.",
+            }
+          : {}),
+      },
+      "local",
+    );
+  }
+
+  /**
+   * Fetch the live bridge inventory (or null when offline) and reconcile auto-
+   * activation against it. Shared by `suggest` / `activate_for` so both see the
+   * same compiled-state + auto-activated snapshot as `list_groups` without
+   * duplicating the GET /tools hop.
+   */
+  private async fetchInventoryAndReconcile(live: LiveClient): Promise<{
+    tools: ReadonlySet<string>;
+  } | null> {
+    const liveAvailable = await live.isLiveAvailable();
+    const inventory = liveAvailable ? await live.listBridgeTools() : null;
+    await this.reconcileAutoActivatedToolGroups(
+      inventory ? { tools: inventory.tools } : null,
+    );
+    return inventory;
+  }
+
+  /**
+   * Augment a {@link RecommendedGroup} with the session + compiled-state
+   * fields the agent needs to act on it: whether it is already active, its
+   * availability, and its catalog description / Unity package dependency.
+   */
+  private augmentRecommendation(
+    g: RecommendedGroup,
+    compiledAvailability: Map<string, { available: boolean | null; reason: string | null }>,
+  ) {
+    const entry = getGroup(g.id);
+    const avail = compiledAvailability.get(g.id);
+    return {
+      id: g.id,
+      reason: g.reason,
+      matchedTags: g.matchedTags,
+      ...(g.fromMutationSignal ? { fromMutationSignal: true } : {}),
+      description: entry?.description ?? null,
+      alreadyActive: this.sessionState.isGroupActive(g.id),
+      available: avail?.available ?? null,
+      availableReason: avail?.reason ?? null,
+      unityPackage: entry?.unityPackage ?? null,
+    };
+  }
+
+  /**
+   * Notify MCP clients when the filtered ListTools surface changed. Skips the
+   * callback when the active group set is unchanged (e.g. no-op reset).
+   */
+  private async maybeNotifyToolListChanged(
+    before: readonly string[],
+  ): Promise<void> {
+    if (!this.onToolListChanged) return;
+    const after = this.sessionState.activeGroups();
+    if (activeGroupsEqual(before, after)) return;
+    await this.onToolListChanged();
+  }
+
+  // M20 Plan 7 / T20.7.0 — reconcile the auto-activated set against the
+  // currently-compiled-in bridge inventory. A group with `autoActivate: true`
+  // is considered package-present when any of its compiled-in tool names
+  // appears in the bridge's `GET /tools` inventory — the same signal
+  // `resolveCompiledAvailability` uses, so no extra package_list round-trip.
+  // The session store records the outcome; we fire the listChanged
+  // notification exactly once when the active set changed. Returns true when
+  // the active set changed (so callers like capabilities / list_groups can
+  // report a fresh snapshot).
+  //
+  // Callers that have ALREADY fetched the bridge inventory (capabilities,
+  // list_groups) pass it via `prefetchedInventory` to avoid a second
+  // `GET /tools` round-trip on the same call.
+  async reconcileAutoActivatedToolGroups(
+    prefetchedInventory?: {
+      tools: ReadonlySet<string>;
+    } | null,
+    options: { notifyListChanged?: boolean } = {},
+  ): Promise<boolean> {
+    if (AUTO_ACTIVATE_GROUPS.length === 0) return false;
+    let inventory = prefetchedInventory;
+    if (inventory === undefined) {
+      const liveAvailable = await this.live.isLiveAvailable();
+      if (!liveAvailable) return false;
+      inventory = await this.live.listBridgeTools();
+    }
+    if (!inventory) return false;
+    const groupsList = groupToTools();
+
+    const satisfied = new Set<string>();
+    for (const entry of AUTO_ACTIVATE_GROUPS) {
+      const groupTools = groupsList[entry.groupId] ?? [];
+      const anyCompiledIn =
+        groupTools.length > 0 &&
+        groupTools.some((t) => inventory!.tools.has(t));
+      if (anyCompiledIn) satisfied.add(entry.groupId);
+    }
+
+    const before = this.sessionState.activeGroups();
+    const changed = this.sessionState.reconcileAutoActivation(satisfied);
+    if (changed.length > 0) {
+      if (options.notifyListChanged !== false) {
+        await this.maybeNotifyToolListChanged(before);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // Resolve compiled-state availability per group from the live bridge. The
+  // bridge reports which tools it compiled in via `GET /tools`; a domain-
+  // gated group is `available: true` when any of its compiled-in tool names
+  // appears in that set, `false` when none do (Unity domain package not
+  // installed), and `null` (unknown) when the bridge is offline.
+  //
+  // Thin async wrapper over {@link computeCompiledAvailability}: fetches the
+  // inventory (or null when the bridge is offline) and delegates. Kept for
+  // the few call sites that don't already have an inventory in hand.
+  private async resolveCompiledAvailability(): Promise<
+    Map<string, { available: boolean | null; reason: string | null }>
+  > {
+    const liveAvailable = await this.live.isLiveAvailable();
+    const inventory = liveAvailable
+      ? await this.live.listBridgeTools()
+      : null;
+    return this.computeCompiledAvailability(inventory, groupToTools());
+  }
+
+  // Pure per-group availability computation given a (possibly null) bridge
+  // tool inventory. Extracted so callers that already fetched the inventory
+  // (capabilities, list_groups) can avoid a second GET /tools hop.
+  private computeCompiledAvailability(
+    inventory: { tools: ReadonlySet<string> } | null,
+    groupsList: Record<string, readonly string[]>,
+  ): Map<string, { available: boolean | null; reason: string | null }> {
+    const out = new Map<string, { available: boolean | null; reason: string | null }>();
+
+    for (const g of TOOL_GROUPS) {
+      if (!g.domainDefine) {
+        out.set(g.id, { available: true, reason: null });
+        continue;
+      }
+      if (!inventory) {
+        out.set(g.id, {
+          available: null,
+          reason:
+            "Bridge offline — compiled-state availability unknown. Call " +
+            "unity_open_mcp_capabilities for the authoritative compiled-state " +
+            "report.",
+        });
+        continue;
+      }
+      const groupTools = groupsList[g.id] ?? [];
+      const anyCompiledIn =
+        groupTools.length > 0 &&
+        groupTools.some((t) => inventory.tools.has(t));
+      out.set(g.id, {
+        available: anyCompiledIn,
+        // specs/feedback.md 2026-07-03 — when the bridge is reachable but the
+        // group's tools are absent, EITHER the Unity package is not installed
+        // OR the installed bridge binary was not built with the domain
+        // extension pack. Mention both so an operator whose package IS
+        // installed lands on the bridge-build fix, not a false install loop.
+        reason: anyCompiledIn
+          ? null
+          : `Group tools are not compiled into the running bridge. Either the ` +
+            `Unity package '${g.unityPackage}' is not installed, OR the ` +
+            `installed bridge binary was built without the ${g.domainDefine} ` +
+            `domain extension pack.`,
+      });
+    }
+    return out;
+  }
+
+  private manageToolsResult(
+    body: Record<string, unknown>,
+  ): CallToolResult {
+    return sourceResult(body, "local");
+  }
+
+  private manageToolsError(code: string, message: string): CallToolResult {
+    return sourceResult({ error: { code, message } }, "local", true);
+  }
+
+  // testsuite-tauri phase-3 — bridge_status. Combines the instance-lock
+  // classifier (the same pure function the LiveClient uses for dead-bridge
+  // detection) with a single /ping probe. The /ping is driven through the
+  // LiveClient's ping handler so it mirrors what `unity_open_mcp_ping` and
+  // the CLI `ping`/`wait-for-ready` see (auth header, ping cache, body shape).
+  //
+  // The coarse `status` token is derived from the two signals:
+  //
+  //   lock="dead_bridge"                       → "dead_bridge"
+  //   /ping reachable, compiling=true          → "compiling"
+  //   /ping reachable, connected=true          → "running"
+  //   /ping UNreachable + Unity running        → "unreachable" (T-fix-3)
+  //   no lock + /ping UNreachable + Unity proc → "dead_bridge" (M27 Plan 1,
+  //                                              cold Safe Mode — reuses the
+  //                                              dead_bridge status token +
+  //                                              recoveryHint; the instance
+  //                                              sub-object carries
+  //                                              `unityProcessPid`)
+  //   otherwise (offline / toolbar off / gone) → "stopped"
+  //
+  // "stopped" intentionally folds two indistinguishable cases from the
+  // MCP-server's vantage point: Unity is not running at all, OR Unity is
+  // running but the operator toggled the bridge off via the toolbar. The
+  // lock summary in the response disambiguates them (`lock === null` → no
+  // Unity; `lock.pid` alive but no listener → toolbar off). The tool never
+  // errors on an offline bridge — `stopped` IS the answer in that case.
+  //
+  // M20 Plan 4-5 / T-fix-3 — "unreachable" splits out the case where Unity IS
+  // running (lock PID alive, often mid-reload) but the listener did not
+  // respond. Pre-fix this collapsed to "stopped", hiding transient reload-
+  // window flakiness behind a clean-looking status. "unreachable" makes it
+  // visible so agents retry instead of treating it as a clean stop. The
+  // `isError:false` contract is preserved — this is richer status, not an
+  // error path.
+  private async routeBridgeStatus(
+    _args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const lockOnDisk = lockPath(this.projectPath);
+    let lock: InstanceLock | null = null;
+    try {
+      lock = readInstanceLock(this.projectPath);
+    } catch {
+      // Unreadable lock → treat as no lock (gone).
+      lock = null;
+    }
+    const classification = classifyInstance(lock);
+
+    // One /ping probe. The LiveClient's ping handler returns the full body
+    // on success, or an isError result with `bridge_offline` on ECONNREFUSED
+    // — both shapes are valid inputs here. A compile-in-progress bridge
+    // returns HTTP 503 from /ping which isLiveAvailable() treats as reachable;
+    // the ping body's `compiling` field is the authoritative signal.
+    const pingResult = await live.route("unity_open_mcp_ping", {});
+    const pingBody = parsePingBody(pingResult);
+    const pingReachable = !pingResult.isError && pingBody !== null;
+    const compiling = pingReachable === true && pingBody?.compiling === true;
+    const connected = pingReachable === true && pingBody?.connected === true;
+
+    // T-fix-3 — when the ping is unreachable, distinguish "Unity is running but
+    // the listener is momentarily down" (lock PID alive / reload window) from a
+    // genuine "nothing there" stop. classification "reloading" covers the
+    // domain-reload window; a live-PID "healthy"/"gone"-with-alive-pid lock
+    // also indicates Unity is up.
+    const lockPidAlive = lock !== null && isPidAlive(lock.pid);
+
+    // M27 Plan 1 — cold Safe Mode detection. When the lock is absent
+    // (classification "gone") AND the ping is unreachable, the bridge's
+    // [InitializeOnLoad] may have never run at all — Unity launched straight
+    // into Safe Mode (bridge assembly failed to compile from a cold start) and
+    // no lock was ever written. Before this fix that state folded into the
+    // generic "stopped", hiding the recovery path (read_compile_errors works
+    // even with the bridge dead — it reads Editor.log offline). Scan for a live
+    // Unity process whose -projectPath references this project; a match is a
+    // strong positive signal of cold Safe Mode and reuses the existing
+    // dead_bridge status token + recoveryHint (no new status). The scan only
+    // runs in this narrow branch (no lock + unreachable) so the happy path and
+    // the reload-window path never pay the ps/PowerShell cost.
+    let unityProcessPid: number | null = null;
+    if (classification === "gone" && !pingReachable) {
+      const proc = findUnityForProject(this.projectPath);
+      if (proc) unityProcessPid = proc.pid;
+    }
+
+    let status: "running" | "compiling" | "stopped" | "dead_bridge" | "unreachable";
+    if (classification === "dead_bridge") {
+      status = "dead_bridge";
+    } else if (compiling) {
+      status = "compiling";
+    } else if (connected) {
+      status = "running";
+    } else if (!pingReachable && unityProcessPid !== null) {
+      // M27 Plan 1 — cold Safe Mode: no lock (bridge never compiled) + a live
+      // Unity process for this project. Reuse the dead_bridge status token so
+      // the existing recoveryHint + nextStep (read_compile_errors) applies
+      // unchanged. Operators get a `unityProcessPid` to confirm the diagnosis.
+      status = "dead_bridge";
+    } else if (!pingReachable && (classification === "reloading" || lockPidAlive)) {
+      // Unity is running but the listener didn't respond — transient (reload
+      // window) or toolbar-off. Surface as unreachable so it isn't masked by
+      // a clean "stopped".
+      status = "unreachable";
+    } else {
+      status = "stopped";
+    }
+
+    const body = {
+      status,
+      // Coarse ready flag for clients that want a single boolean: true only
+      // when the bridge is connected AND idle (the same rule wait-for-ready
+      // uses for poll termination).
+      ready: status === "running",
+      projectPath: this.projectPath,
+      // M23 Plan 2 — top-level mirror of the instance-lock classification
+      // (healthy | reloading | dead_bridge | gone) + a structured recovery
+      // hint. Mirrors `instance.classification` at the top level so agents
+      // can branch on a single field without digging into the instance
+      // sub-object; `recoveryHint` is null unless the status has a specific
+      // recovery tool to call (today: dead_bridge → read_compile_errors).
+      // Feedback 2026-06-29: a dead_bridge must read as "Unity likely in
+      // Safe Mode / compile failure", not the generic "stopped" the bare
+      // status used to suggest.
+      classification,
+      recoveryHint: bridgeStatusRecoveryHint(status),
+      instance: {
+        lockPath: lockOnDisk,
+        classification,
+        lock: lock ? summarizeBridgeStatusLock(lock) : null,
+        // M27 Plan 1 — PID of the live Unity process for this project, when
+        // the cold-Safe-Mode scan matched one. Omitted (absent) when no scan
+        // ran (happy path / reload window) or when the scan found no match.
+        ...(unityProcessPid !== null ? { unityProcessPid } : {}),
+      },
+      ping: pingReachable
+        ? {
+            reachable: true,
+            connected: pingBody?.connected ?? null,
+            compiling: pingBody?.compiling ?? null,
+            isPlaying: pingBody?.isPlaying ?? null,
+            unityVersion: pingBody?.unityVersion ?? null,
+            bridgeVersion: pingBody?.bridgeVersion ?? null,
+            mode: pingBody?.mode ?? null,
+          }
+        : { reachable: false },
+      nextStep: bridgeStatusNextStep(status),
+    };
+
+    // bridge_status never reports an error — even a stopped bridge is a
+    // successful status read. _source=local because the synthesis happens in
+    // the MCP server (no bridge tool endpoint, no batch Unity).
+    return sourceResult(body, "local");
+  }
+
+  private async routeDoctor(live: LiveClient): Promise<CallToolResult> {
+    const statusResult = await this.routeBridgeStatus({}, live);
+    const status = parseResultBody(statusResult);
+    const ping = status?.ping;
+    const pingBody = ping && typeof ping === "object"
+      ? ping as Record<string, unknown>
+      : null;
+    const bridge: DoctorBridgeSignal = pingBody
+      ? {
+          reachable: pingBody.reachable === true,
+          connected: typeof pingBody.connected === "boolean" ? pingBody.connected : null,
+          compiling: typeof pingBody.compiling === "boolean" ? pingBody.compiling : null,
+          bridgeVersion: typeof pingBody.bridgeVersion === "string"
+            ? pingBody.bridgeVersion
+            : null,
+          unityVersion: typeof pingBody.unityVersion === "string"
+            ? pingBody.unityVersion
+            : null,
+        }
+      : { reachable: false };
+    const report = await buildDoctorReport({
+      projectPath: this.projectPath,
+      port: resolvePort(this.projectPath),
+      bridge,
+    });
+    return sourceResult(report, "local");
+  }
+
+  private async routeOutputCapture(
+    live: LiveClient,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const tool = args.tool;
+    if (
+      typeof tool !== "string" ||
+      !(CAPTURABLE_OUTPUT_TOOLS as readonly string[]).includes(tool)
+    ) {
+      return localError(
+        "output_tool_not_allowed",
+        "tool must be one of the read-only tools listed in the input schema.",
+      );
+    }
+    const targetArgs = isRecord(args.arguments) ? args.arguments : {};
+    const label = typeof args.label === "string" ? args.label : undefined;
+    const result = await this.routeCore(live, tool, targetArgs);
+    try {
+      const metadata = await this.outputStore.write(
+        tool,
+        targetArgs,
+        result,
+        label,
+      );
+      return sourceResult({
+        status: "captured",
+        output: metadata,
+        nextStep:
+          "Call unity_open_mcp_output_read with this id and a bounded chunk.",
+      }, "local");
+    } catch (error) {
+      return localError(
+        "output_capture_failed",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  private async routeOutputList(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const limit = typeof args.limit === "number" ? args.limit : 20;
+    const outputs = await this.outputStore.list(limit);
+    return sourceResult({
+      status: "ok",
+      count: outputs.length,
+      outputs,
+    }, "local");
+  }
+
+  private async routeOutputRead(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (typeof args.id !== "string") {
+      return localError("missing_parameter", "id is required.");
+    }
+    const offset = typeof args.offset_chars === "number"
+      ? args.offset_chars
+      : 0;
+    const maxChars = typeof args.max_chars === "number"
+      ? args.max_chars
+      : undefined;
+    try {
+      const chunk = await this.outputStore.read(args.id, offset, maxChars);
+      return chunk
+        ? sourceResult({ status: "ok", ...chunk }, "local")
+        : localError("output_not_found", `Output '${args.id}' was not found.`);
+    } catch (error) {
+      return localError(
+        "invalid_output_id",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  private async routeOutputDelete(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (args.confirm !== true) {
+      return localError(
+        "confirmation_required",
+        "Set confirm=true to delete this generated output.",
+      );
+    }
+    if (typeof args.id !== "string") {
+      return localError("missing_parameter", "id is required.");
+    }
+    try {
+      const deleted = await this.outputStore.delete(args.id);
+      return deleted
+        ? sourceResult({ status: "deleted", id: args.id }, "local")
+        : localError("output_not_found", `Output '${args.id}' was not found.`);
+    } catch (error) {
+      return localError(
+        "invalid_output_id",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  // ── M31 Plan 3 — Editor fd-exhaustion operator surfaces (local-routed) ──
+  //
+  // restart_editor (T31.3, reactive kill) + resource_pressure (T31.4,
+  // proactive prediction). Both resolve entirely inside the MCP server: they
+  // act on the OS process (kill / lsof / /proc), never on the bridge. The
+  // bridge is the thing that dies on fd-exhaustion, so neither tool may
+  // depend on it for its primary path. restart_editor still consults the
+  // bridge opportunistically for the active-scene-dirty signal — the Editor
+  // is hung, but the HTTP listener might still be up long enough to answer
+  // a read-only status call before the kill.
+
+  /**
+   * T31.3 — terminate the hung Unity Editor after confirming the
+   * `editor_fd_exhaustion` signature is present in Editor.log. Requires
+   * explicit `confirm: true`. The relaunch half is intentionally deferred
+   * (the Hub owns the interactive-Editor launch recipe); the response tells
+   * the operator/agent to relaunch via the Hub.
+   *
+   * Safety contract (the plan's "explicit confirmation" requirement):
+   *   1. Refuses unless `confirm: true` is passed. A dry-run call (confirm
+   *      false or absent) returns the PID + diagnosis it would act on, no
+   *      side effect.
+   *   2. Refuses when the fd-exhaustion signature is ABSENT from Editor.log.
+   *      Never restart on a plain `dead_bridge` (usually a fixable compile
+   *      failure) or a merely offline bridge.
+   *   3. Surfaces unsaved-scene risk when the bridge is still reachable
+   *      enough to report dirty scenes. Does NOT block the kill — the Editor
+   *      is hung — but makes the risk visible in the response.
+   */
+  private async routeRestartEditor(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const confirm = args.confirm === true;
+    const graceMs =
+      typeof args.kill_grace_ms === "number" &&
+      Number.isInteger(args.kill_grace_ms) &&
+      args.kill_grace_ms >= 0 &&
+      args.kill_grace_ms <= MAX_KILL_WAIT_MS
+        ? args.kill_grace_ms
+        : DEFAULT_KILL_GRACE_MS;
+
+    // 1. Resolve the fd-exhaustion signature from Editor.log FIRST. This is
+    //    the gate: the tool must NEVER restart on a plain dead_bridge / a
+    //    fixable compile failure. We reuse the same offline log read +
+    //    health-issue extractor as read_compile_errors so the diagnosis is
+    //    identical to what the agent already saw.
+    const logPath = resolveEditorLogPath(this.projectPath, undefined, this.resolveLiveEditorPid(), this.globalLogPathOverride).path;
+    const tail = readLogTail(logPath, DEFAULT_LOG_TAIL_BYTES);
+    let signaturePresent = false;
+    let signatureSource: "editor_log" | "live_console" | null = null;
+    let logWarning: string | null = null;
+    if (tail.error || !tail.exists) {
+      // Without the log we cannot confirm the signature from the file. The
+      // live-console fallback below may still recover it.
+      logWarning = tail.error
+        ? `Editor.log unreadable at ${logPath}: ${tail.error}`
+        : `No Editor.log found at ${logPath}.`;
+    } else {
+      const issues = extractProjectHealthIssues(tail.content);
+      signaturePresent = issues.some((i) => i.kind === "editor_fd_exhaustion");
+      if (signaturePresent) {
+        signatureSource = "editor_log";
+      } else {
+        logWarning =
+          "The editor_fd_exhaustion signature is NOT present in the recent " +
+          "Editor.log tail. The Editor may be slow/stuck for a different " +
+          "reason (a fixable compile failure, a modal, an unresponsive main " +
+          "thread). Re-run unity_open_mcp_read_compile_errors to confirm " +
+          "the diagnosis before killing the Editor.";
+      }
+    }
+
+    // feedback-fable-04-08 §2b — live-console signature fallback. When the log
+    // file did not carry the signature (it may be the wrong/stale log for the
+    // running session, or the bridge is still up and the Bee exception is only
+    // in the live console via LogEntries), probe the bridge's console read as a
+    // secondary signature source. The fd-exhaustion exception is raised into
+    // the live Unity console independently of whichever Editor.log file the
+    // resolver picked, so this catches the case the file read missed. The
+    // bridge is usually down by full fd-exhaustion, so this is opportunistic —
+    // a failure here leaves the file-based verdict standing.
+    if (!signaturePresent) {
+      try {
+        const liveAvailable = await live.isLiveAvailable();
+        if (liveAvailable) {
+          const consoleResult = await live.route(
+            "unity_senses_read_console",
+            { max_entries: 200, type: "error", detail: "verbose" },
+          );
+          const consoleBody = parseResultBody(consoleResult);
+          const text = this.serializeConsoleEntries(consoleBody);
+          if (text) {
+            const liveIssues = extractProjectHealthIssues(text);
+            if (liveIssues.some((i) => i.kind === "editor_fd_exhaustion")) {
+              signaturePresent = true;
+              signatureSource = "live_console";
+              logWarning = null;
+            }
+          }
+        }
+      } catch {
+        // Bridge unreachable (expected on fd-exhaustion). The file-based
+        // verdict above is the authoritative fallback.
+      }
+    }
+
+    // 2. Resolve the live Unity PID via the process scan (same primitive
+    //    bridge_status uses for cold-Safe-Mode detection). The bridge may
+    //    already be down (it dies on fd-exhaustion), so we cannot rely on
+    //    the instance lock's pid alone.
+    let pid: number | null = null;
+    try {
+      const proc = findUnityForProject(this.projectPath);
+      pid = proc ? proc.pid : null;
+    } catch {
+      pid = null;
+    }
+
+    // 3. Dry-run branch: confirm was false/absent. Return the diagnosis +
+    //    the PID the tool WOULD kill, with no side effect. Lets an agent
+    //    preview before committing.
+    if (!confirm) {
+      return sourceResult(
+        {
+          action: "restart_editor",
+          confirm: false,
+          dryRun: true,
+          signaturePresent,
+          ...(signatureSource !== null ? { signatureSource } : {}),
+          ...(pid !== null ? { wouldKillPid: pid } : {}),
+          ...(logWarning !== null ? { warning: logWarning } : {}),
+          projectPath: this.projectPath,
+          message:
+            "Dry-run preview. Pass confirm: true to actually terminate the " +
+            "hung Unity Editor. Only do so after read_compile_errors " +
+            "confirms an editor_fd_exhaustion issue — killing the Editor " +
+            "can destroy unsaved scene work and in-flight asset imports.",
+        },
+        "local",
+      );
+    }
+
+    // 4. Confirmed-path refusals. Each guard surfaces a structured code so
+    //    an agent can branch on why the kill did not happen.
+    if (logWarning !== null && !signaturePresent) {
+      return sourceResult(
+        {
+          error: {
+            code: "restart_signature_absent",
+            message: logWarning,
+            logPath,
+          },
+        },
+        "local",
+        true,
+      );
+    }
+    if (pid === null) {
+      return sourceResult(
+        {
+          error: {
+            code: "unity_process_not_found",
+            message:
+              "No live Unity process matches this project's path. The " +
+              "Editor may have already exited, or it was launched without " +
+              "-projectPath (the scanner cannot match a bare editor " +
+              "launch). Relaunch Unity for this project via the Hub.",
+            projectPath: this.projectPath,
+          },
+        },
+        "local",
+        true,
+      );
+    }
+
+    // 5. Opportunistic active-scene-dirty check. The Editor is hung, but the
+    //    bridge HTTP listener might still be up long enough to answer a
+    //    read-only status call. If so, surface dirtyScenes[] as a warning so
+    //    the operator knows what unsaved work the kill will lose. This does
+    //    NOT block the kill — the Editor is hung, saving is not an option.
+    let dirtyScenesWarning: Array<{ name: string; path: string; isDirty: boolean }> | null = null;
+    try {
+      const liveAvailable = await live.isLiveAvailable();
+      if (liveAvailable) {
+        const dirtyResult = await live.route(
+          "unity_open_mcp_scene_get_dirty_summary",
+          {},
+        );
+        const dirtyBody = parseResultBody(dirtyResult);
+        if (dirtyBody && Array.isArray(dirtyBody.scenes)) {
+          const dirty = (dirtyBody.scenes as Array<Record<string, unknown>>)
+            .filter((s) => s.isDirty === true)
+            .map((s) => ({
+              name: typeof s.name === "string" ? s.name : "",
+              path: typeof s.path === "string" ? s.path : "",
+              isDirty: true,
+            }));
+          if (dirty.length > 0) dirtyScenesWarning = dirty;
+        }
+      }
+    } catch {
+      // The bridge is unreachable (expected on fd-exhaustion). Swallow — the
+      // dirty-scene signal is opportunistic, not load-bearing.
+    }
+
+    // 6. Kill the Editor.
+    const kill = await killEditorProcess(pid, graceMs);
+    return this.restartEditorKillResponse(pid, graceMs, kill, dirtyScenesWarning, signatureSource);
+  }
+
+  /** Build the confirmed-kill response from a {@link KillResult}. */
+  private restartEditorKillResponse(
+    pid: number,
+    graceMs: number,
+    kill: KillResult,
+    dirtyScenesWarning: Array<{ name: string; path: string; isDirty: boolean }> | null,
+    signatureSource: "editor_log" | "live_console" | null,
+  ): CallToolResult {
+    if (kill.terminated) {
+      return sourceResult(
+        {
+          action: "restart_editor",
+          confirm: true,
+          killed: true,
+          pid: kill.pid,
+          method: kill.method,
+          elapsedMs: kill.elapsedMs,
+          graceMs,
+          ...(signatureSource !== null ? { signatureSource } : {}),
+          ...(dirtyScenesWarning !== null
+            ? {
+                dirtyScenesWarning,
+                dirtyScenesNote:
+                  "These scenes had unsaved changes when the Editor was " +
+                  "killed — that work is lost. Saving is not an option when " +
+                  "the Editor is hung mid-build; surface this to the operator.",
+              }
+            : {}),
+          nextSteps: [
+            "Editor terminated. Relaunch Unity for this project via the Hub " +
+              "(the MCP server does not own the interactive-Editor launch " +
+              "recipe — the flags the Hub used at original launch are not " +
+              "knowable from here).",
+            "After relaunch, poll unity_open_mcp_bridge_status until it " +
+              "returns status: \"running\" to confirm the bridge reconnected " +
+              "and wrote a fresh instance lock.",
+            "Once running, call unity_open_mcp_resource_pressure to sample " +
+              "the fresh Editor's fd baseline — the leak accumulates across " +
+              "domain reloads, so a fresh process starts back near zero.",
+          ],
+        },
+        "local",
+      );
+    }
+    // Kill failed — the Editor is still alive (or its state is unknown).
+    return sourceResult(
+      {
+        action: "restart_editor",
+        confirm: true,
+        killed: false,
+        pid: kill.pid,
+        reason: kill.reason,
+        message: kill.message,
+        graceMs,
+        nextSteps: [
+          "The automated kill did not terminate the Editor. The operator " +
+            "must force-quit Unity manually (Activity Monitor / Task " +
+            "Manager / `kill -9 <pid>`).",
+          kill.reason === "not_found"
+            ? "The PID vanished between the scan and the kill — the Editor " +
+              "may have exited on its own. Re-run unity_open_mcp_bridge_status " +
+              "to confirm state before retrying."
+            : "After a manual force-quit, relaunch Unity via the Hub and " +
+              "poll unity_open_mcp_bridge_status until running.",
+        ],
+      },
+      "local",
+      true,
+    );
+  }
+
+  /**
+   * Flatten a unity_senses_read_console result body into a single string the
+   * health-issue extractor can scan for the fd-exhaustion signature. The
+   * console result is a JSON object with an `entries[]` array of
+   * `{ message, stack, ... }`; we join message + stack so the Bee driver's
+   * `Could not register to wait for file descriptor N` frame (which lives in
+   * the stack trace) is reachable by {@link extractProjectHealthIssues}.
+   * Returns "" when the body has no entries.
+   */
+  private serializeConsoleEntries(body: unknown): string {
+    if (!body || typeof body !== "object") return "";
+    const entries = (body as { entries?: unknown }).entries;
+    if (!Array.isArray(entries)) return "";
+    const parts: string[] = [];
+    for (const ent of entries) {
+      if (!ent || typeof ent !== "object") continue;
+      const e = ent as { message?: unknown; stack?: unknown };
+      if (typeof e.message === "string") parts.push(e.message);
+      if (typeof e.stack === "string") parts.push(e.stack);
+    }
+    return parts.join("\n");
+  }
+
+  /**
+   * T31.4 — sample the live Unity process's file-descriptor usage and report
+   * headroom against Mono's ~1024 fd ceiling (the real trip point for the Bee
+   * build-driver hang). Proactive counterpart to restart_editor: lets an agent
+   * warn the operator to save + restart BEFORE the Editor hangs, while the
+   * bridge is still healthy. The probe runs server-side (lsof / /proc / Handle
+   * Count) and does NOT require the bridge to be reachable — the bridge is
+   * what dies on fd-exhaustion.
+   *
+   * Records the sample in the session-scoped in-memory ring so successive
+   * calls build a trend (monotonic climb = leak in progress). No disk cache.
+   */
+  private async routeResourcePressure(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    // 1. Resolve the PID. An explicit pid arg wins; otherwise scan for the
+    //    live Unity process for this project (same primitive bridge_status
+    //    uses). The probe must NOT depend on the bridge.
+    let pid: number | null = null;
+    if (typeof args.pid === "number" && Number.isInteger(args.pid) && args.pid > 0) {
+      pid = args.pid;
+    } else {
+      try {
+        const proc = findUnityForProject(this.projectPath);
+        pid = proc ? proc.pid : null;
+      } catch {
+        pid = null;
+      }
+    }
+    if (pid === null) {
+      return sourceResult(
+        {
+          error: {
+            code: "unity_process_not_found",
+            message:
+              "No live Unity process matches this project's path, and no " +
+              "explicit pid was supplied. resource_pressure samples the OS " +
+              "process directly (it does not depend on the bridge) — open " +
+              "Unity for this project first, or pass an explicit pid.",
+            projectPath: this.projectPath,
+          },
+        },
+        "local",
+        true,
+      );
+    }
+
+    // 2. Probe + record the sample. A failed probe still records a sample
+    //    (count: null) so the trend detector sees the gap and does not
+    //    interpolate across it.
+    const probe = countFileDescriptors(pid);
+    const count = probe.count;
+    const headroom = computeFdHeadroom(count, "approximate" in probe ? probe.approximate : false);
+    const ts = Date.now();
+    this.sessionState.recordFdSample({ ts, pid, count });
+    const samples = this.sessionState.fdSamplesSnapshot();
+    const trend = analyzeFdTrend(samples);
+
+    // 3. Build the response. The launchContextCaveat is always present so an
+    //    agent (and the operator) understands the Mono-ceiling-vs-OS-soft-
+    //    limit nuance. warningState is non-null only when there is something
+    //    to surface (warn/critical/leaking); ok+stable stays silent.
+    const fdMethod = probe.method;
+    const approximate = "approximate" in probe ? probe.approximate : false;
+    const probeReason = "reason" in probe ? probe.reason : null;
+    const probeMessage = "message" in probe ? probe.message : null;
+
+    const warningState =
+      headroom.state === "warn" || headroom.state === "critical" || trend.state === "leaking"
+        ? {
+            level:
+              headroom.state === "critical"
+                ? "critical"
+                : trend.state === "leaking"
+                  ? "leaking"
+                  : "warn",
+            message:
+              headroom.state === "critical"
+                ? `Editor fd usage is at ${Math.round(headroom.pressureRatio * 100)}% of ` +
+                  `Mono's ${FD_CEILING}-descriptor ceiling — the next domain reload is ` +
+                  `likely to trip the Bee build-driver hang. Save scene work and restart ` +
+                  `Unity via the Hub now, before the Editor hangs.`
+                : trend.state === "leaking"
+                  ? `Editor fd usage is climbing monotonically across samples (leak in ` +
+                    `progress): trend delta ${trend.delta} over ${trend.sampleCount} ` +
+                    `sample(s). Save scene work and plan a restart before the count ` +
+                    `crosses the ${FD_CEILING}-descriptor ceiling.`
+                  : `Editor fd usage is at ${Math.round(headroom.pressureRatio * 100)}% of ` +
+                    `Mono's ${FD_CEILING}-descriptor ceiling. Monitor the trend; if it ` +
+                    `keeps climbing across domain reloads, save scene work and restart ` +
+                    `Unity via the Hub before the Editor hangs.`,
+          }
+        : null;
+
+    return sourceResult(
+      {
+        pid,
+        fdCount: count,
+        fdMethod,
+        approximate,
+        ceiling: FD_CEILING,
+        headroom: headroom.headroom,
+        pressureRatio: headroom.pressureRatio,
+        state: headroom.state,
+        reliable: headroom.reliable,
+        trend,
+        samples: samples.map((s) => ({
+          ts: s.ts,
+          pid: s.pid,
+          count: s.count,
+        })),
+        sampleCount: samples.length,
+        launchContextCaveat: LAUNCH_CONTEXT_CAVEAT,
+        ...(probeReason !== null ? { probeReason } : {}),
+        ...(probeMessage !== null ? { probeMessage } : {}),
+        ...(warningState !== null
+          ? {
+              warning: warningState,
+              agentNextSteps: [
+                "Surface this to the operator — the Editor is approaching " +
+                  "fd-exhaustion and the bridge (the thing that dies on " +
+                  "exhaustion) cannot recover on its own.",
+                "If scene work is unsaved, recommend saving now while the " +
+                  "bridge is still healthy.",
+                "When the operator is ready, restart Unity via the Hub. " +
+                  "After relaunch, call resource_pressure again to sample " +
+                  "the fresh Editor's fd baseline (a fresh process starts " +
+                  "back near zero).",
+              ],
+            }
+          : {}),
+      },
+      "local",
+    );
+  }
+
+  // ── M26 Plan 2 — Unity Hub control (local-routed) ────────────────
+  //
+  // Each of these resolves entirely inside the MCP server (no bridge tool
+  // endpoint, no batch Unity) → every response is tagged `_source: "local"`.
+  // Read-only members are plain JSON bodies; mutating members return the
+  // gate-consistent mutation/gate/agentNextSteps envelope shape so agents
+  // parse them uniformly, with gate.skipped=true because these are system-
+  // level ops where the project-asset gate does not apply (paths_hint N/A).
+
+  private async routeHubListEditors(): Promise<CallToolResult> {
+    const editors = this.hubBackend.listInstalledEditors();
+    return sourceResult(
+      { editors, count: editors.length },
+      "local",
+    );
+  }
+
+  private async routeHubAvailableReleases(): Promise<CallToolResult> {
+    const result = await this.hubBackend.fetchAvailableReleases();
+    return sourceResult(
+      {
+        entries: result.entries,
+        count: result.entries.length,
+        stale: result.stale,
+        fetchedAt: result.fetchedAt,
+      },
+      "local",
+    );
+  }
+
+  private async routeHubInstallEditor(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const version = typeof args.version === "string" ? args.version : "";
+    const changeset = typeof args.changeset === "string" ? args.changeset : undefined;
+    if (!version.trim()) {
+      return localError("missing_parameter", "version is required.");
+    }
+    const res = this.hubBackend.openInstallDeepLink(version, changeset);
+    return hubMutationEnvelope({
+      success: res.opened,
+      output: { deepLink: res.deepLink, version, changeset: changeset ?? null },
+      error: res.error,
+      nextSteps: res.opened
+        ? [
+            "Unity Hub opened at the install dialog for " +
+              version +
+              ". The download runs inside the Hub (watch its progress UI).",
+            "There is no in-call completion detection — poll " +
+              "unity_open_mcp_hub_list_editors after the Hub finishes to confirm the new editor.",
+          ]
+        : [
+            "Ensure Unity Hub is installed and registered as the unityhub:// handler, then retry.",
+            "Fallback: open the release-notes URL from hub_available_releases in a browser and install manually.",
+          ],
+      isError: !res.opened,
+    });
+  }
+
+  private async routeHubInstallModules(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const version = typeof args.version === "string" ? args.version : "";
+    const changeset = typeof args.changeset === "string" ? args.changeset : undefined;
+    const modules = Array.isArray(args.modules)
+      ? args.modules.filter((m): m is string => typeof m === "string")
+      : [];
+    if (!version.trim()) {
+      return localError("missing_parameter", "version is required.");
+    }
+    const res = this.hubBackend.openInstallDeepLink(version, changeset);
+    return hubMutationEnvelope({
+      success: res.opened,
+      output: {
+        deepLink: res.deepLink,
+        version,
+        changeset: changeset ?? null,
+        modulesRequested: modules,
+        note: "The unityhub:// scheme does not expose a module-specific deep link; the Hub opens at the version's install dialog where the operator selects the modules.",
+      },
+      error: res.error,
+      nextSteps: res.opened
+        ? [
+            `Unity Hub opened at the install dialog for ${version}. Select the requested modules (${modules.join(", ") || "none specified"}) in the Hub UI.`,
+            "Poll unity_open_mcp_hub_list_editors (which scans Data/PlaybackEngines) afterwards to confirm the new modules.",
+          ]
+        : [
+            "Ensure Unity Hub is installed and registered as the unityhub:// handler, then retry.",
+          ],
+      isError: !res.opened,
+    });
+  }
+
+  private async routeHubGetInstallPath(): Promise<CallToolResult> {
+    const res = this.hubBackend.getInstallPath();
+    return sourceResult(
+      { path: res.path, source: res.source, error: res.error },
+      "local",
+      res.error !== null,
+    );
+  }
+
+  private async routeHubSetInstallPath(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const path = typeof args.path === "string" ? args.path : "";
+    if (!path.trim()) {
+      return localError("missing_parameter", "path is required.");
+    }
+    const res = this.hubBackend.setInstallPath(path);
+    return hubMutationEnvelope({
+      success: res.success,
+      output: { path, hubCliOutput: res.output },
+      error: res.error,
+      nextSteps: res.success
+        ? [`Default Unity Editor install path set to ${path}.`]
+        : [
+            "Set the UNITY_HUB_PATH env var to the Unity Hub binary if the CLI was not found, then retry.",
+          ],
+      isError: !res.success,
+    });
+  }
+
+  private async routeFindReferences(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    // M22 — resolve profile -> detail. compact (default) maps to summary
+    // (counts/byKind/byFolder only); balanced -> normal; full -> verbose.
+    const { detail, profile } = readProfileAndDetail(args, "summary");
+    const wantPaging = typeof args.page_size === "number" && args.page_size > 0;
+
+    const liveAvailable = await live.isLiveAvailable();
+    if (liveAvailable) {
+      logRoute("[unity-open-mcp] Route: find_references -> live");
+      // The live bridge only honors max_results (no detail/per-file/threshold).
+      // Ask for the full set when paging so the cursor can walk it; otherwise
+      // honor the legacy max_results cap. The 0 here is the server-internal
+      // "unlimited" sentinel (documented in the find-references schema); callers
+      // never pass it — the schema declares minimum: 1 for caller-facing use.
+      const liveArgs: Record<string, unknown> = {
+        ...args,
+        max_results: wantPaging ? 0 : (typeof args.max_results === "number" ? args.max_results : 100),
+      };
+      const result = await live.route("unity_open_mcp_find_references", liveArgs);
+      // M31-optimizations Plan 1 / H2 — fold + tag _source=live + stamp _route
+      // in ONE parse + ONE stringify. Previously this was three cycles:
+      // foldFindReferencesLive → tagSource → injectRouteMeta. T6.1's _source
+      // contract is preserved (clients switching on _source still see "live").
+      return transformLiveResult(
+        result,
+        "live",
+        { route: "live" },
+        (body) => foldFindReferencesLiveBody(body, profile, wantPaging, args),
+      );
+    }
+
+    logRoute(
+      "[unity-open-mcp] Route: find_references -> offline (live bridge unavailable)",
+    );
+
+    const assetPath = typeof args.asset_path === "string" ? args.asset_path : undefined;
+    const guid = typeof args.guid === "string" ? args.guid : undefined;
+
+    if (!assetPath && !guid) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: {
+                code: "missing_parameter",
+                message: "Either 'asset_path' or 'guid' is required.",
+              },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    try {
+      const result = await findReferencesOffline({
+        assetPath,
+        guid,
+        detail,
+        // When paging, fetch the full set; otherwise honor the legacy cap.
+        // 0 is the server-internal "unlimited" sentinel (see find-references
+        // schema description); the schema's caller-facing minimum is 1.
+        maxResults: wantPaging ? 0 : (typeof args.max_results === "number" ? args.max_results : 100),
+        maxPerFile: typeof args.max_per_file === "number" ? args.max_per_file : 5,
+        patternThreshold: typeof args.pattern_threshold === "number" ? args.pattern_threshold : 0,
+        projectRoot: this.projectPath,
+      });
+      // M22 — page the referencedBy list when requested (balanced/full only;
+      // compact returns an empty list by design).
+      const withPaging = wantPaging
+        ? pageFindReferencesResult(result, args.page_size as number, typeof args.cursor === "string" ? (args.cursor as string) : undefined)
+        : result;
+      return sourceResult(withPaging, "offline");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: { code: "offline_error", message },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+  }
+
+  // M24 Plan 2 / T24.2 — dependencies (forward + reverse edges + impact
+  // analysis). Offline-first when no bridge is connected; the live
+  // DependenciesTool is the fallback when the bridge is up. The live tool does
+  // not yet honor include_impact / max_impact_depth — those are offline-only
+  // today, so when the bridge is up and impact is requested we route offline
+  // regardless (the offline path is the only one with the transitive closure).
+  private async routeDependencies(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const { detail } = readProfileAndDetail(args, "normal");
+    const assetPath = typeof args.asset_path === "string" ? args.asset_path : undefined;
+    const guid = typeof args.guid === "string" ? args.guid : undefined;
+    const includeImpact = args.include_impact === true;
+
+    if (!assetPath && !guid) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: {
+                code: "missing_parameter",
+                message: "Either 'asset_path' or 'guid' is required.",
+              },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const liveAvailable = await live.isLiveAvailable();
+
+    // Impact analysis is offline-only. When requested, go straight to the
+    // offline path even if the bridge is up — the live DependenciesTool has no
+    // transitive-closure surface yet.
+    if (!includeImpact && liveAvailable) {
+      logRoute("[unity-open-mcp] Route: dependencies -> live");
+      // The live tool honors asset_path/guid/detail/max_results only.
+      const liveArgs: Record<string, unknown> = {
+        asset_path: assetPath,
+        guid,
+        detail,
+        max_results: typeof args.max_results === "number" ? args.max_results : 100,
+      };
+      const result = await live.route("unity_open_mcp_dependencies", liveArgs);
+      // M31-optimizations Plan 1 / H2 — tag _source=live + stamp _route in ONE
+      // parse + ONE stringify. Previously this was two cycles:
+      // tagSource → injectRouteMeta. T6.1's _source=live contract preserved.
+      return transformLiveResult(result, "live", { route: "live" });
+    }
+
+    logRoute(
+      includeImpact && liveAvailable
+        ? "[unity-open-mcp] Route: dependencies -> offline (include_impact is offline-only)"
+        : "[unity-open-mcp] Route: dependencies -> offline (live bridge unavailable)",
+    );
+
+    try {
+      const result = await dependenciesOffline({
+        assetPath,
+        guid,
+        detail,
+        maxResults: typeof args.max_results === "number" ? args.max_results : 100,
+        includeImpact,
+        maxImpactDepth: typeof args.max_impact_depth === "number" ? args.max_impact_depth : 5,
+        projectRoot: this.projectPath,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+        isError: false,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              error: { code: "offline_error", message },
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+  }
+
+  // M22 — verify tools (validate_edit / scan_paths). The bridge always returns
+  // the full issues[] list; we fold + page server-side per the output profile
+  // (compact = counts only, balanced/full keep + page issues).
+  private async routeVerifyResult(
+    toolName: string,
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const { profile } = readProfileAndDetail(args, "summary");
+    const pageSize = typeof args.page_size === "number" && args.page_size > 0 ? (args.page_size as number) : 0;
+    const cursor = typeof args.cursor === "string" ? (args.cursor as string) : undefined;
+
+    // Forward to live/batch exactly as the generic path would. The bridge
+    // ignores the unknown profile/page_size/cursor keys (JsonBody substring-
+    // searches only for keys it asks for), so they pass through harmlessly.
+    // M31-optimizations Plan 1 / H2 — defer the _route stamp to the single-
+    // parse fold below (saves one parse+stringify per call vs. the previous
+    // injectRouteMeta → parseResultBody → withResultBody chain).
+    const canBatch = this.batch.isBatchTool(toolName);
+    let raw: CallToolResult;
+    let routeMeta: RouteMeta;
+    if (!canBatch) {
+      raw = await live.route(toolName, args);
+      routeMeta = { route: "live" };
+    } else {
+      const liveAvailable = await live.isLiveAvailable();
+      if (liveAvailable) {
+        raw = await live.route(toolName, args);
+        routeMeta = { route: "live" };
+      } else {
+        raw = await this.batch.route(toolName, args);
+        routeMeta = { route: "batch", fallbackReason: "live_unavailable" };
+      }
+    }
+
+    // feedback-fable-04-08 §7 — rewrite the generic live_unavailable to
+    // editor_busy when the batch hit a live editor's project lock.
+    routeMeta = this.rewriteEditorBusy(raw, routeMeta);
+
+    const body = parseResultBody(raw);
+    if (body === null) {
+      // Body not parseable — fall back to the legacy injectRouteMeta path so
+      // _route is still stamped (matches pre-change behavior on this edge).
+      return injectRouteMeta(raw, routeMeta);
+    }
+    if (body.error) {
+      return injectRouteMeta(raw, routeMeta);
+    }
+
+    // Stamp _route on the parsed body BEFORE folding so the key order matches
+    // the pre-change chain (injectRouteMeta ran first, then foldVerifyResult
+    // spread its result on top). foldVerifyResult's spreads (`...rest` /
+    // `...result`) carry `_route` through unchanged, preserving byte-identical
+    // output. Single stringify via withResultBody below.
+    body._route = routeMeta;
+    const folded = foldVerifyResult(body, toolName, profile, { page_size: pageSize, cursor });
+    return withResultBody(raw, folded);
+  }
+
+  // M22 — scene_get_data. Resolves the output profile (onto detail) and pages
+  // the node stream server-side. The bridge detail/max_nodes params keep
+  // working as back-compat aliases; profile wins when both are present.
+  private async routeSceneGetData(
+    args: Record<string, unknown>,
+    live: LiveClient,
+  ): Promise<CallToolResult> {
+    const { detail } = readProfileAndDetail(args, "summary");
+    const wantPaging = typeof args.page_size === "number" && args.page_size > 0;
+
+    // Build the args the bridge sees: profile resolved to detail (the bridge's
+    // real knob), legacy max_nodes honored, paging keys stripped (the bridge
+    // would ignore them anyway, but keep the call clean).
+    const bridgeArgs: Record<string, unknown> = { ...args };
+    delete bridgeArgs.profile;
+    delete bridgeArgs.page_size;
+    delete bridgeArgs.cursor;
+    bridgeArgs.detail = detail;
+    // M3 — when paging, request the full hierarchy from the bridge. The bridge
+    // clamps max_nodes to >= 1 (ScenesTools.cs:387), so 0 is NOT an unlimited
+    // sentinel there; without this override the default 200 would cap the
+    // flattened stream and paging could never walk past node 200 even once the
+    // field path is fixed. Use a large explicit cap so paging can walk the
+    // whole tree; applyPaging enforces the per-page size.
+    if (wantPaging) {
+      bridgeArgs.max_nodes = SCENE_PAGING_MAX_NODES;
+    }
+
+    const canBatch = this.batch.isBatchTool("unity_open_mcp_scene_get_data");
+    let raw: CallToolResult;
+    if (!canBatch) {
+      raw = await live.route("unity_open_mcp_scene_get_data", bridgeArgs);
+      raw = injectRouteMeta(raw, { route: "live" });
+    } else {
+      const liveAvailable = await live.isLiveAvailable();
+      if (liveAvailable) {
+        raw = await live.route("unity_open_mcp_scene_get_data", bridgeArgs);
+        raw = injectRouteMeta(raw, { route: "live" });
+      } else {
+        raw = await this.batch.route("unity_open_mcp_scene_get_data", bridgeArgs);
+        // feedback-fable-04-08 §7 — rewrite to editor_busy when the batch hit
+        // a live editor's project lock. Compute the meta from the raw result
+        // (which carries the editor_instance_locked error) before stamping.
+        const meta = this.rewriteEditorBusy(raw, {
+          route: "batch",
+          fallbackReason: "live_unavailable",
+        });
+        raw = injectRouteMeta(raw, meta);
+      }
+    }
+
+    if (!wantPaging) return raw;
+
+    const body = parseResultBody(raw);
+    if (body === null) return raw;
+    if (body.error) return raw;
+
+    const pageSize = args.page_size as number;
+    const cursor = typeof args.cursor === "string" ? (args.cursor as string) : undefined;
+    const paged = pageSceneNodes(body, pageSize, cursor);
+    return withResultBody(raw, paged);
+  }
+}
+
+/**
+ * Page the scene_get_data node stream. The bridge emits a per-root `roots`
+ * array (summary: root roster) or a nested hierarchy (normal/verbose). We page
+ * the FLATTENED node stream so the cursor is a stable position regardless of
+ * the detail mode, then re-hang the page as a flat `nodes` array with the
+ * original scene metadata preserved.
+ */
+function pageSceneNodes(
+  body: Record<string, unknown>,
+  pageSize: number,
+  cursor: string | undefined,
+): Record<string, unknown> {
+  const flat = flattenSceneBody(body);
+  const { page, block } = applyPaging(flat, "scene_get_data", { page_size: pageSize, cursor });
+
+  // Preserve scene-level metadata; replace the structural root/hierarchy fields
+  // with the flat paged node list + a note explaining the page shape.
+  // M3 — the bridge nests the hierarchy under `body.scene` (ScenesTools.cs:
+  // 393-417 emits `{"status":"ok","scene":{...,"roots":[...],"truncated":N}}`),
+  // so the structural fields live on `body.scene`, not `body`. The previous
+  // destructure looked at the top level and silently dropped the bridge's
+  // `truncated` count; we now pull it from `body.scene` and re-attach it on
+  // the page so callers can tell paging-truncated (resumable via next_cursor)
+  // from bridge-truncated (the source cap was hit).
+  //
+  // B-N20 — the previous rewrite built a fresh `{status, scene: {...}}` object,
+  // silently discarding every OTHER top-level field. The most important of
+  // those is `_route` (stamped at :2409/2414/2417 to signal live vs batch
+  // fallback), which docs/api/routing-lifecycle.md documents as the agent's
+  // data-origin signal: a paging agent would lose the live-vs-batch-fallback
+  // indication whenever `page_size` is supplied, while the unpaged response
+  // still carries it. Spread the rest of `body` (everything except `scene`)
+  // so the page matches the unpaged response's top-level shape.
+  const scene = (body.scene && typeof body.scene === "object")
+    ? body.scene as Record<string, unknown>
+    : {};
+  const { roots, rootGameObjects, nodes, truncated, moreHidden, pagination: _existing, ...sceneMeta } = scene;
+  void roots;
+  void rootGameObjects;
+  void nodes;
+  void truncated;
+  void moreHidden;
+  void _existing;
+
+  // Pull the top-level meta (everything except `scene`, which we rebuild).
+  const { scene: _s, ...topMeta } = body;
+  void _s;
+
+  const result: Record<string, unknown> = {
+    ...topMeta,
+    status: body.status ?? "ok",
+    scene: {
+      ...sceneMeta,
+      nodes: page,
+      pagingNote: "page_size returns a flattened node stream; re-read without page_size for the structural root/hierarchy view",
+    },
+  };
+  // Carry the bridge's source-side truncation count through to the page so an
+  // agent can distinguish "more pages" (pagination.truncated) from "the bridge
+  // capped the hierarchy" (scene.truncated). Both can be non-zero at once.
+  if (typeof truncated === "number" && truncated > 0) {
+    (result.scene as Record<string, unknown>).truncated = truncated;
+  }
+
+  return attachPagination(result, block);
+}
+
+/**
+ * Flatten the scene body into a node stream for paging. Handles both the
+ * summary root roster (array of root objects) and the nested normal/verbose
+ * hierarchy (objects with `children`).
+ */
+function flattenSceneBody(body: Record<string, unknown>): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    out.push(obj);
+    const children = obj.children;
+    if (Array.isArray(children)) {
+      for (const child of children) walk(child);
+    }
+  };
+
+  // M3 — the bridge nests everything one level down under `body.scene`
+  // (`{"status":"ok","scene":{...,"roots":[...]}}`, ScenesTools.cs:393-417).
+  // The previous code read `body.roots` / `body.rootGameObjects` directly, so
+  // `rootField` was always undefined and paging returned an empty node list
+  // while claiming completeness. Read from `body.scene` first, then fall back
+  // to the top level for any caller that hands us a pre-unwrapped body.
+  const scene = (body.scene && typeof body.scene === "object")
+    ? body.scene as Record<string, unknown>
+    : body;
+  // The bridge emits `roots` (summary) or `rootGameObjects` (normal/verbose);
+  // accept either.
+  const rootField = Array.isArray(scene.roots) ? scene.roots : scene.rootGameObjects;
+  if (Array.isArray(rootField)) {
+    for (const root of rootField) walk(root);
+  }
+  return out;
+}
+
+// M3 — large explicit cap forwarded to the bridge when paging so the
+// flattened stream is not truncated at the default 200 before paging even
+// starts. applyPaging enforces the per-page size; this only lifts the
+// source-side ceiling.
+const SCENE_PAGING_MAX_NODES = 100_000;

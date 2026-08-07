@@ -1,0 +1,87 @@
+# Bridge HTTP API
+
+Unity bridge endpoints are served by `packages/bridge/Editor/Bridge/BridgeHttpServer.cs`.
+
+Default bind is loopback (`127.0.0.1`).
+
+## Endpoints
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/ping` | `GET` | Bridge and editor health snapshot. |
+| `/instance` | `GET` | Runtime instance metadata snapshot. |
+| `/events` | `GET` | SSE event stream (console/editor-state events). |
+| `/events/poll` | `GET` | Pull-style event drain endpoint. |
+| `/tools` | `GET` | Compiled-state tool inventory + group→tools map (used by capabilities / manage_tools for per-group availability). |
+| `/tools/{toolName}` | `POST` | Execute one bridge tool. |
+| `/resources` | `GET` | List bridge resources. |
+| `/resources/{route}` | `GET` | Read one bridge resource payload. |
+
+## Port and discovery
+
+- Default port is deterministic per project path.
+- Optional override:
+  - `UNITY_OPEN_MCP_BRIDGE_PORT`
+  - Unity arg `-UNITY_OPEN_MCP_BRIDGE_PORT=<port>`
+- Running bridge writes an instance lock file under `~/.unity-open-mcp/instances/`.
+- MCP server uses that lock for project-to-port resolution.
+- The bearer token remains stable for one Unity Editor session, including
+  domain reloads and listener reacquisition, and rotates when the session is
+  released. On `401`, a long-running MCP server re-reads the live lock and
+  retries once only when the endpoint or token changed.
+
+## Authentication and bind mode
+
+- `authMode: "none"` (default): requests accepted without bearer token.
+- `authMode: "required"`: requests must send `Authorization: Bearer <token>`.
+- Remote bind (`bindAddress: "0.0.0.0"`) is intended for controlled environments and should be paired with `authMode: "required"`.
+- If remote access is needed, terminate TLS in front of the bridge (reverse proxy or tunnel).
+
+## Request size limit
+
+`POST /tools/{toolName}` accepts at most 1 MiB (1,048,576 bytes) of UTF-8
+request body. The bridge enforces the limit both from `Content-Length` and
+while reading streamed/chunked bodies. Oversized requests return HTTP `413`
+with error code `request_too_large`; they are rejected before tool dispatch.
+
+## Tool execution envelopes
+
+`POST /tools/{toolName}` responses typically include:
+
+- `ok`: success marker
+- `result`: tool payload (on success)
+- `error`: structured error object (on failure)
+- optional lifecycle/settle metadata for mutating tools
+
+## Gate policy
+
+For a mutating tool, the bridge selects the effective gate mode in this order:
+
+1. A valid request-level `gate` value (`"enforce"`, `"warn"`, or `"off"`).
+2. The project default in `.unity-open-mcp/settings.json`.
+
+An omitted, malformed, or unknown request value falls back to the project
+default. The gate value declared by a registry tool is catalog/recommendation
+metadata; it does not override that project default during dispatch.
+
+`GatePolicy.Execute` then applies the selected mode to the
+checkpoint → mutate → validate → delta flow. Changing this precedence or its
+fallback behavior is a bridge API contract change.
+
+## Health check example
+
+```bash
+curl -s "http://127.0.0.1:<port>/ping"
+```
+
+Use `/ping` to confirm:
+
+- bridge reachability
+- compile/play state
+- readiness before running mutating tools
+
+## Related docs
+
+- [Routing and lifecycle](routing-lifecycle.md)
+- [MCP client configuration](../setup/client-configuration.md)
+- [Architecture](../architecture.md)

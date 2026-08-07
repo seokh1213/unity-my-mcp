@@ -1,0 +1,21 @@
+{
+  "name": "com.seokh1213.unity-open-mcp-bridge.Editor.Tests",
+  "rootNamespace": "UnityOpenMcpBridge.Tests",
+  "references": [
+    "com.seokh1213.unity-open-mcp-bridge.Editor",
+    "com.seokh1213.unity-open-mcp-bridge.Dependencies.Editor",
+    "com.seokh1213.unity-open-mcp-bridge.TestRunner.Editor",
+    "com.seokh1213.unity-open-mcp-verify.Editor"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

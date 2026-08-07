@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { OutputStore } from "./output-store.js";
+
+const RESULT: CallToolResult = {
+  content: [{ type: "text", text: JSON.stringify({ items: [1, 2, 3] }) }],
+  isError: false,
+};
+
+test("output store writes, lists, chunks, and deletes a captured result", async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), "mcp-output-store-"));
+  try {
+    const store = new OutputStore(projectPath);
+    const metadata = await store.write(
+      "unity_open_mcp_scene_get_data",
+      { max_depth: 2 },
+      RESULT,
+      "scene snapshot",
+    );
+
+    const listed = await store.list();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]?.id, metadata.id);
+    assert.equal(listed[0]?.label, "scene snapshot");
+
+    const first = await store.read(metadata.id, 0, 24);
+    assert.ok(first);
+    assert.equal(first.returnedChars, 24);
+    assert.equal(first.nextOffsetChars, 24);
+    const rest = await store.read(metadata.id, first.nextOffsetChars!, 1000);
+    assert.ok(rest);
+    assert.equal(rest.nextOffsetChars, null);
+    assert.equal(first.text + rest.text, JSON.stringify({
+      tool: "unity_open_mcp_scene_get_data",
+      arguments: { max_depth: 2 },
+      result: RESULT,
+    }));
+
+    assert.equal(await store.delete(metadata.id), true);
+    assert.equal(await store.read(metadata.id), null);
+    assert.equal(await store.delete(metadata.id), false);
+  } finally {
+    await rm(projectPath, { recursive: true, force: true });
+  }
+});
+
+test("output store rejects path-shaped ids", async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), "mcp-output-store-"));
+  try {
+    const store = new OutputStore(projectPath);
+    await assert.rejects(store.read("../../manifest.json"), /UUID/);
+    await assert.rejects(store.delete("not-an-id"), /UUID/);
+  } finally {
+    await rm(projectPath, { recursive: true, force: true });
+  }
+});

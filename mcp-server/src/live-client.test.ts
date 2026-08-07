@@ -1,0 +1,2490 @@
+// M13 T4.5 — LiveClient × dismiss-loop integration.
+//
+// Drives a real local HTTP "bridge" stub through the compile-wait path and
+// verifies the launch-errors dismiss loop is:
+//   1. started (with an abort signal) whenever waitForCompile is entered,
+//   2. aborted the moment the bridge reports idle (compiling=false,
+//      connected=true),
+//   3. skipped entirely when UNITY_OPEN_MCP_NO_AUTO_DISMISS_LAUNCH_ERRORS=1.
+//
+// The OS-clicking loop itself is stubbed via the protected `runDismissLoop`
+// hook so no PowerShell / osascript / xdotool is invoked.
+//
+// Note: `unity_open_mcp_ping` is NOT used here — its handler fetches /ping
+// directly and never enters waitForCompile. We route a generic tool so the
+// call goes handleToolCall → ensureReady → waitForCompile on a 503.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  createServer,
+  type Server as HttpServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PingCache } from "./ping-cache.js";
+import { LiveClient, shouldRetryPostAfterFailure } from "./live-client.js";
+import { projectHash } from "./instance-discovery.js";
+import { setUnityProcessScannerForTest } from "./running-unity.js";
+import type { PollAndDismissOptions } from "./dialog-dismiss.js";
+
+interface CapturedDismiss {
+  opts: PollAndDismissOptions;
+  aborted: boolean;
+}
+
+/**
+ * LiveClient subclass that records every dismiss-loop invocation and
+ * resolves the loop's promise when (if) the AbortController fires. The real
+ * production loop polls the OS; here we only assert it was started and got
+ * aborted at the right time.
+ */
+class SpyLiveClient extends LiveClient {
+  readonly dismissCalls: CapturedDismiss[] = [];
+
+  protected runDismissLoop(opts: PollAndDismissOptions): Promise<void> {
+    const captured: CapturedDismiss = { opts, aborted: false };
+    this.dismissCalls.push(captured);
+    return new Promise<void>((resolve) => {
+      if (opts.abortSignal?.aborted) {
+        captured.aborted = true;
+        resolve();
+        return;
+      }
+      opts.abortSignal?.addEventListener(
+        "abort",
+        () => {
+          captured.aborted = true;
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  }
+}
+
+interface BridgeStub {
+  server: HttpServer;
+  port: number;
+  close(): Promise<void>;
+  /** Replace the response handler on the fly to flip compiling → idle. */
+  setHandler(fn: (req: IncomingMessage, res: ServerResponse) => void): void;
+}
+
+function startBridgeStub(
+  initialHandler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<BridgeStub> {
+  return new Promise((resolve) => {
+    let handler = initialHandler;
+    const server = createServer((req, res) => handler(req, res));
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      resolve({
+        server,
+        port,
+        close: () => new Promise<void>((r) => server.close(() => r())),
+        setHandler: (fn) => {
+          handler = fn;
+        },
+      });
+    });
+  });
+}
+
+/** 503 response — bridge listener up, editor still compiling. */
+function compilingHandler(_req: IncomingMessage, res: ServerResponse): void {
+  res.writeHead(503, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ connected: false, compiling: true }));
+}
+
+/**
+ * 200 handler that serves a proper idle PingResponse on /ping (so the
+ * compile-wait exit condition `!compiling && connected` is met) and a
+ * generic success body on /tools/... (so the post-compile tool POST
+ * completes). Path-aware because waitForCompile polls /ping while the
+ * subsequent postTool POSTs to /tools/{name}.
+ */
+function idleOkHandler(req: IncomingMessage, res: ServerResponse): void {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  if (req.url === "/ping") {
+    res.end(
+      JSON.stringify({
+        connected: true,
+        projectPath: "/proj",
+        unityVersion: "6000.0.0f1",
+        bridgeVersion: "0.1.0",
+        mode: "live",
+        compiling: false,
+        isPlaying: false,
+      }),
+    );
+    return;
+  }
+  // /tools/{name} — a DIRECT_RESPONSE_TOOLS-style success body.
+  res.end(JSON.stringify({ ok: true }));
+}
+
+test("LiveClient: starts the dismiss loop during compile-wait, aborts it on idle", async () => {
+  const bridge = await startBridgeStub(compilingHandler);
+  try {
+    const client = new SpyLiveClient(bridge.port, new PingCache());
+
+    // Flip the bridge to idle shortly AFTER the compile poll enters. The
+    // loop must start on a 503 and only stop when idle arrives — scheduling
+    // the flip keeps the test from racing the first poll tick.
+    const flip = setTimeout(() => bridge.setHandler(idleOkHandler), 150);
+
+    // A generic (non-ping) tool routes through ensureReady → waitForCompile.
+    await client.route("unity_open_mcp_validate_edit", { paths: ["Assets"] });
+    clearTimeout(flip);
+
+    assert.equal(
+      client.dismissCalls.length,
+      1,
+      "dismiss loop started once during the compile wait",
+    );
+    const call = client.dismissCalls[0];
+    assert.ok(call.opts.abortSignal, "dismiss loop received an abort signal");
+    assert.equal(call.aborted, true, "dismiss loop aborted when compile resolved");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("LiveClient: dismiss loop is skipped when opted out via env", async () => {
+  const prev = process.env.UNITY_OPEN_MCP_NO_AUTO_DISMISS_LAUNCH_ERRORS;
+  process.env.UNITY_OPEN_MCP_NO_AUTO_DISMISS_LAUNCH_ERRORS = "1";
+  try {
+    const bridge = await startBridgeStub(compilingHandler);
+    try {
+      const client = new SpyLiveClient(bridge.port, new PingCache());
+      const flip = setTimeout(() => bridge.setHandler(idleOkHandler), 150);
+
+      await client.route("unity_open_mcp_validate_edit", { paths: ["Assets"] });
+      clearTimeout(flip);
+
+      assert.equal(
+        client.dismissCalls.length,
+        0,
+        "opt-out must preserve pre-feature behavior (no dismiss loop started)",
+      );
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    if (prev === undefined) delete process.env.UNITY_OPEN_MCP_NO_AUTO_DISMISS_LAUNCH_ERRORS;
+    else process.env.UNITY_OPEN_MCP_NO_AUTO_DISMISS_LAUNCH_ERRORS = prev;
+  }
+});
+
+// ----- M14: bearer token header -----
+
+/**
+ * Handler that records the Authorization header of the first /ping request it
+ * sees, then responds with an idle 200. Used to assert LiveClient attaches the
+ * bearer token discovered from the instance lock.
+ */
+function headerCapturingHandler(
+  seen: { auth?: string | null },
+): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
+    if (req.url === "/ping" && seen.auth === undefined) {
+      seen.auth = req.headers["authorization"] ?? null;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/ping") {
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: "/proj",
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  };
+}
+
+test("LiveClient: sends Authorization: Bearer <token> when a token was provided", async () => {
+  const seen: { auth?: string | null } = {};
+  const bridge = await startBridgeStub(headerCapturingHandler(seen));
+  try {
+    const token = "deadbeef".repeat(8);
+    const client = new LiveClient(bridge.port, new PingCache(), token);
+    await client.isLiveAvailable();
+    assert.equal(
+      seen.auth,
+      `Bearer ${token}`,
+      "Authorization header must carry the discovered token",
+    );
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("LiveClient: omits Authorization header when no token was provided", async () => {
+  const seen: { auth?: string | null } = {};
+  const bridge = await startBridgeStub(headerCapturingHandler(seen));
+  try {
+    const client = new LiveClient(bridge.port, new PingCache());
+    await client.isLiveAvailable();
+    assert.equal(
+      seen.auth,
+      null,
+      "No Authorization header when the client has no token (authMode \"none\")",
+    );
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("LiveClient: refreshes a stale token after one 401 response", async () => {
+  const s = makeSandbox();
+  const projectPath = "/test/AuthRefreshGame";
+  const freshToken = "fresh-token";
+  const seen: Array<string | undefined> = [];
+  const bridge = await startBridgeStub((req, res) => {
+    seen.push(req.headers.authorization);
+    if (req.headers.authorization !== `Bearer ${freshToken}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "unauthorized" } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        connected: true,
+        projectPath,
+        unityVersion: "6000.0.0f1",
+        bridgeVersion: "0.1.0",
+        mode: "live",
+        compiling: false,
+        isPlaying: false,
+      }),
+    );
+  });
+  try {
+    plantLock(s, projectPath, process.pid, 0, "idle", bridge.port, freshToken);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "stale-token",
+      projectPath,
+    );
+
+    assert.equal(await client.isLiveAvailable(), true);
+    assert.deepEqual(seen, ["Bearer stale-token", `Bearer ${freshToken}`]);
+  } finally {
+    await bridge.close();
+    disposeSandbox(s);
+  }
+});
+
+// ----- Dead-bridge fail-fast -----
+//
+// When the bridge assembly fails to recompile, /ping ECONNREFUSED forever.
+// Rather than hang on the 120s compile-wait, LiveClient must read the instance
+// lock, detect the stale-heartbeat + live-PID signature, and return an
+// immediate bridge_compile_failed error pointing at read_compile_errors.
+
+interface Sandbox {
+  dir: string;
+}
+
+function makeSandbox(): Sandbox {
+  const dir = mkdtempSync(join(tmpdir(), "lc-"));
+  return { dir };
+}
+
+function disposeSandbox(s: Sandbox): void {
+  try {
+    rmSync(s.dir, { recursive: true, force: true });
+  } catch {
+    // best-effort
+  }
+}
+
+/** Plant a lock for `projectPath` in the sandbox with the given heartbeat age
+ *  and PID. Points HOME/USERPROFILE at the sandbox so the module reads it. */
+function plantLock(
+  s: Sandbox,
+  projectPath: string,
+  pid: number,
+  heartbeatAgeMs: number,
+  state: string = "reloading",
+  port: number = 22028,
+  authToken: string = "deadbeef",
+): void {
+  process.env.HOME = s.dir;
+  process.env.USERPROFILE = s.dir;
+  const hash = projectHash(projectPath);
+  const dir = join(s.dir, ".unity-open-mcp", "instances");
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const path = join(dir, `${hash}.json`);
+  const heartbeatAt = new Date(Date.now() - heartbeatAgeMs).toISOString();
+  const payload = {
+    pid,
+    port,
+    authToken,
+    projectPath,
+    projectHash: hash,
+    startedAt: heartbeatAt,
+    updatedAt: heartbeatAt,
+    heartbeatAt,
+    state,
+    isPlaying: false,
+    isCompiling: false,
+    bridgeVersion: "0.1.0",
+    unityVersion: "6000.0.0f1",
+  };
+  writeFileSync(path, JSON.stringify(payload));
+}
+
+const DEAD_BRIDGE_PROJECT = "/test/DeadBridgeGame";
+
+test("LiveClient: fail-fast bridge_compile_failed when heartbeat is stale + PID alive", async () => {
+  // No bridge stub at all — /ping must ECONNREFUSED. The lock shows our own
+  // PID (alive) with a heartbeat far past the stale threshold → dead_bridge.
+  const s = makeSandbox();
+  try {
+    plantLock(s, DEAD_BRIDGE_PROJECT, process.pid, 60_000, "reloading");
+    const client = new LiveClient(1, new PingCache(), undefined, DEAD_BRIDGE_PROJECT);
+
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_compile_failed");
+    assert.ok(
+      body.error.message.includes("read_compile_errors"),
+      "error must point the agent at read_compile_errors",
+    );
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("LiveClient: does NOT fail-fast bridge_compile_failed when a fresh test-pending file exists", async () => {
+  // specs/feedback.md — a Unity test run can freeze the heartbeat writer long
+  // enough to trip the stale-heartbeat threshold, flipping the classification
+  // to dead_bridge even though the run will recover. When a fresh
+  // test-pending-*.json signal exists, deadBridgeResult() must return null so
+  // the client keeps waiting instead of poisoning the session. With no bridge
+  // stub here, the wait loop eventually exhausts and returns bridge_offline —
+  // the point is that it does NOT return the immediate bridge_compile_failed.
+  const s = makeSandbox();
+  try {
+    plantLock(s, DEAD_BRIDGE_PROJECT, process.pid, 60_000, "reloading");
+    // Plant a fresh test-pending file alongside the lock (same status dir).
+    const statusDir = join(s.dir, ".unity-open-mcp");
+    if (!existsSync(statusDir)) mkdirSync(statusDir, { recursive: true });
+    writeFileSync(join(statusDir, "test-pending-run-abc.json"), "{}");
+
+    const client = new LiveClient(1, new PingCache(), undefined, DEAD_BRIDGE_PROJECT);
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.notEqual(body.error.code, "bridge_compile_failed");
+    assert.equal(body.error.code, "bridge_offline");
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("LiveClient: returns bridge_offline (not bridge_compile_failed) when PID is dead", () => {
+  // Dead PID → classifyInstance returns "gone", not "dead_bridge". The client
+  // must fall back to the original bridge_offline behavior, NOT fail-fast.
+  const s = makeSandbox();
+  try {
+    plantLock(s, DEAD_BRIDGE_PROJECT, 999_999_999, 60_000);
+    const client = new LiveClient(1, new PingCache(), undefined, DEAD_BRIDGE_PROJECT);
+
+    // ensureReady is private; route through a tool call. Because /ping throws
+    // and the lock says "gone", we expect the generic offline error.
+    return client.route("unity_open_mcp_validate_edit", { paths: ["Assets"] }).then(
+      (result) => {
+        assert.equal(result.isError, true);
+        const body = JSON.parse((result.content[0] as { text: string }).text);
+        assert.equal(body.error.code, "bridge_offline");
+      },
+    );
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+// ----- M27 Plan 1 — cold Safe Mode (no lock + live Unity process) -----
+//
+// When Unity launches straight into Safe Mode, no instance lock is written
+// (the bridge's [InitializeOnLoad] never ran). classifyInstance(null) →
+// "gone", which pre-fix folded into the generic bridge_offline. The
+// coldSafeModeResult scan reuses the bridge_compile_failed shape so the agent
+// gets the read_compile_errors recovery hint instead of guessing.
+
+const COLD_SAFE_PROJECT = "/test/ColdSafeGame";
+
+test("LiveClient: tool call with no lock + live Unity process returns bridge_compile_failed (cold Safe Mode)", async () => {
+  // No lock planted → classifyInstance returns "gone". The scanner fake
+  // reports a Unity process for this project → coldSafeModeResult kicks in.
+  const s = makeSandbox();
+  const restore = setUnityProcessScannerForTest({
+    scan() {
+      return [{ pid: 7777, projectPath: COLD_SAFE_PROJECT }];
+    },
+  });
+  try {
+    // No bridge stub at all — /ping ECONNREFUSED.
+    const client = new LiveClient(1, new PingCache(), undefined, COLD_SAFE_PROJECT);
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_compile_failed");
+    assert.ok(
+      body.error.message.includes("read_compile_errors"),
+      "cold Safe Mode error points at read_compile_errors",
+    );
+    assert.ok(
+      body.error.message.includes("Safe Mode"),
+      "cold Safe Mode error names Safe Mode explicitly",
+    );
+  } finally {
+    restore();
+    disposeSandbox(s);
+  }
+});
+
+test("LiveClient: ping with no lock + live Unity process returns bridge_compile_failed (cold Safe Mode)", async () => {
+  // ping is the first probe many agents use. It must surface the same
+  // recovery hint as a tool call, not a generic bridge_offline.
+  const s = makeSandbox();
+  const restore = setUnityProcessScannerForTest({
+    scan() {
+      return [{ pid: 8888, projectPath: COLD_SAFE_PROJECT }];
+    },
+  });
+  try {
+    const client = new LiveClient(1, new PingCache(), undefined, COLD_SAFE_PROJECT);
+    const result = await client.route("unity_open_mcp_ping", {});
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_compile_failed");
+  } finally {
+    restore();
+    disposeSandbox(s);
+  }
+});
+
+test("LiveClient: no lock + no Unity process still returns bridge_offline (genuine offline)", async () => {
+  // Regression guard: the cold-Safe-Mode scan must not flip a genuine "Unity
+  // is not running" state into bridge_compile_failed.
+  const s = makeSandbox();
+  const restore = setUnityProcessScannerForTest({
+    scan() {
+      return [];
+    },
+  });
+  try {
+    const client = new LiveClient(1, new PingCache(), undefined, COLD_SAFE_PROJECT);
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_offline");
+  } finally {
+    restore();
+    disposeSandbox(s);
+  }
+});
+
+test("LiveClient: mid-session dead bridge (lock + stale heartbeat) unchanged by cold Safe Mode scan", async () => {
+  // Regression guard for the mid-session dead-bridge path. A live PID + stale
+  // heartbeat classifies as "dead_bridge" (not "gone"), so coldSafeModeResult
+  // returns null and the existing deadBridgeResult fast-path still fires.
+  const s = makeSandbox();
+  const restore = setUnityProcessScannerForTest({
+    scan() {
+      return [{ pid: 4321, projectPath: DEAD_BRIDGE_PROJECT }];
+    },
+  });
+  try {
+    plantLock(s, DEAD_BRIDGE_PROJECT, process.pid, 60_000, "reloading");
+    const client = new LiveClient(1, new PingCache(), undefined, DEAD_BRIDGE_PROJECT);
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_compile_failed");
+  } finally {
+    restore();
+    disposeSandbox(s);
+  }
+});
+
+test("LiveClient: no projectPath preserves original offline behavior on unreachable bridge", async () => {
+  // Without projectPath threaded in, the dead-bridge check is skipped —
+  // existing callers that don't pass the arg keep working. T-fix-2 still runs
+  // the bounded retry loop, but with no lock to read it classifies "gone" each
+  // attempt and eventually returns bridge_offline.
+  const client = new LiveClient(1, new PingCache());
+  const result = await client.route("unity_open_mcp_validate_edit", {
+    paths: ["Assets"],
+  });
+  assert.equal(result.isError, true);
+  const body = JSON.parse((result.content[0] as { text: string }).text);
+  assert.equal(body.error.code, "bridge_offline");
+});
+
+// ----- T-fix-2: transient-connection recovery (M20 Plan 4-5) -----
+//
+// Two recovery paths were added for the domain-reload listener gap:
+//   1. lock classification "reloading" → waitForCompile then retry (the
+//      listener socket is torn down for the reload duration)
+//   2. transient refusal with no reload signal → bounded backoff retry
+// Both must RECOVER instead of returning bridge_offline on a blip. The dead-
+// bridge fast-path above must still fail fast.
+
+/**
+ * Handler that refuses every connection (ECONNREFUSED-equivalent: no listener).
+ * Used to simulate the reload window where the bridge socket is down.
+ */
+// (no handler — port with nothing listening produces ECONNREFUSED on connect)
+
+test("T-fix-2: transient refusal during a reloading lock window enters the wait path", async () => {
+  // Plant a lock with state="reloading" + live PID (our own pid) + fresh
+  // heartbeat → classifyInstance returns "reloading". The recovery helper must
+  // enter waitForCompile (NOT return bridge_offline instantly). We point the
+  // client at a port that never comes up and race against a guard: if the
+  // recovery path was entered, the call is still in waitForCompile at the
+  // guard cutoff → pass. If it returned instantly with bridge_offline, the
+  // recovery path was NOT taken → fail.
+  const s = makeSandbox();
+  const projectPath = "/test/ReloadRecoveryGame";
+  plantLock(s, projectPath, process.pid, 0, "reloading");
+  // Pin the compile-wait small (tunables are read at LiveClient construction,
+  // so set the env BEFORE `new LiveClient`). The route() promise below is
+  // abandoned when the 3s guard wins the race; with the default 120s cap its
+  // ref'd sleep timers kept `node --test` alive ~2 minutes after every
+  // subtest had passed. 3s means the abandoned waitForCompile winds down
+  // right around the guard cutoff instead.
+  const prevCompileWait = process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+  process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = "3000";
+  try {
+    const client = new LiveClient(1, new PingCache(), undefined, projectPath);
+
+    // Race the call against a 3s guard. waitForCompile caps at the pinned 3s;
+    // if the recovery path was entered we are either still waiting at the
+    // guard cutoff or have just timed out with compile_timeout — both prove
+    // the wait path ran.
+    type Outcome =
+      | { kind: "result"; result: CallToolResult }
+      | { kind: "still-waiting" };
+    const stillWaiting = new Promise<Outcome>((resolve) => {
+      setTimeout(() => resolve({ kind: "still-waiting" }), 3000);
+    });
+    const outcome = await Promise.race<Outcome>([
+      client
+        .route("unity_open_mcp_validate_edit", { paths: ["Assets"] })
+        .then((r): Outcome => ({ kind: "result", result: r })),
+      stillWaiting,
+    ]);
+
+    if (outcome.kind === "still-waiting") {
+      // Recovery path entered (waitForCompile active) — the bug is fixed.
+      return;
+    }
+    // If it returned, it must NOT be the instant bridge_offline — only
+    // compile_timeout or bridge_compile_failed prove the wait/recovery path ran.
+    assert.equal(outcome.result.isError, true);
+    const body = JSON.parse((outcome.result.content[0] as { text: string }).text);
+    assert.ok(
+      body.error.code === "compile_timeout" || body.error.code === "bridge_compile_failed",
+      `Expected compile_timeout/bridge_compile_failed (recovery path entered), got ${body.error.code}`,
+    );
+  } finally {
+    if (prevCompileWait === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = prevCompileWait;
+    disposeSandbox(s);
+  }
+});
+
+test("T-fix-2: transient refusal with no reload signal exhausts retries then offline", async () => {
+  // No lock file → classifyInstance "gone" every attempt → the bounded backoff
+  // retry path. With nothing ever coming up, the loop must exhaust its retries
+  // and return bridge_offline (proving the retry path runs and terminates,
+  // rather than hanging or instant-offline). The "after N retries" message
+  // suffix distinguishes this from the pre-fix instant offline.
+  const s = makeSandbox();
+  const projectPath = "/test/BackoffExhaustGame";
+  try {
+    // Port 1 — nothing listening, ECONNREFUSED every probe.
+    const client = new LiveClient(1, new PingCache(), undefined, projectPath);
+    const result = await client.route("unity_senses_read_console", {});
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_offline");
+    // The recovery helper's offline message names the retry count — proves the
+    // backoff loop ran instead of the pre-fix instant offline.
+    assert.ok(
+      body.error.message.includes("retries"),
+      `expected the retry-exhausted offline message, got: ${body.error.message}`,
+    );
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("T-fix-2: dead-bridge still fails fast despite recovery paths", async () => {
+  // Same as the existing fail-fast test but explicit: the recovery paths must
+  // NOT mask a dead bridge. Stale heartbeat + live PID → dead_bridge →
+  // bridge_compile_failed immediately, no waiting.
+  const s = makeSandbox();
+  try {
+    plantLock(s, DEAD_BRIDGE_PROJECT, process.pid, 60_000, "reloading");
+    const client = new LiveClient(1, new PingCache(), undefined, DEAD_BRIDGE_PROJECT);
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    assert.equal(result.isError, true);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_compile_failed");
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+// ----- Endpoint refresh from lock (specs/feedback.md entries 2 + 4A) -----
+//
+// LiveClient cached baseUrl/authToken once at construction. On a Unity restart
+// (new PID/port/authToken in the lock) every retry hit the dead cached port
+// for minutes (entry 2), and the POST-path retry re-dispatched the Work to the
+// new bridge — duplicate side-effects (entry 4A). The fix: handleTransientOffline
+// calls refreshEndpointFromLock() first, and postTool only re-POSTs when the
+// endpoint actually changed.
+
+const REFRESH_PROJECT = "/test/RestartRefreshGame";
+
+/**
+ * Handler that serves idle 200 on /ping and a DIRECT_RESPONSE-style success on
+ * /tools/*, recording how many tool POSTs it received. Used to prove (a) the
+ * client reached this stub after a lock rewrite, and (b) no duplicate POSTs.
+ */
+function countingIdleHandler(
+  toolHits: { count: number },
+): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
+    if (req.url?.startsWith("/tools/")) toolHits.count++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/ping") {
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: REFRESH_PROJECT,
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  };
+}
+
+test("refresh: LiveClient re-points at the new port after a Unity restart (entry 2)", async () => {
+  // Start a stub on port A, plant a lock pointing at port A (live PID = us).
+  // Then rewrite the lock to port B, start a stub on port B, and close stub A.
+  // A tool call must now succeed against port B — proving baseUrl refreshed.
+  const s = makeSandbox();
+  const hitsB: { count: number } = { count: 0 };
+  try {
+    const bridgeA = await startBridgeStub(countingIdleHandler({ count: 0 }));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridgeA.port);
+    const client = new LiveClient(
+      bridgeA.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    // Simulate the restart: new port in the lock, stub B up, stub A down.
+    const bridgeB = await startBridgeStub(countingIdleHandler(hitsB));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridgeB.port);
+    await bridgeA.close();
+
+    // route a read-only tool. The first fetch hits the dead port A → ECONNREFUSED
+    // → handleTransientOffline → refreshEndpointFromLock re-points to port B →
+    // the /ping probe succeeds → caller retries → succeeds on port B.
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    assert.equal(result.isError, false, "tool must succeed against the new port");
+    assert.ok(
+      hitsB.count >= 1,
+      "the tool POST reached stub B (the refreshed endpoint)",
+    );
+    await bridgeB.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("refresh: connection failure (socket reset) RETRIES on unchanged endpoint (entry 2026-07-02-b)", async () => {
+  // A bridge that is UP for /ping (so handleTransientOffline recovers → null)
+  // but whose FIRST /tools/* POST hard-resets the socket (req.socket.destroy),
+  // then succeeds on the next POST. undici throws a TypeError for a socket
+  // reset — a *connection* failure, not a response timeout. Because no bytes
+  // reached the server's dispatch queue on the reset POST, no side effect is
+  // possible and re-POSTing is SAFE even on an unchanged endpoint. The client
+  // must retry and the second POST must succeed.
+  //
+  // This is the regression test for the bug where a burst of parallel /tools/*
+  // calls left a dead connection in the pool: every subsequent POST threw a
+  // TypeError on connect, the old "unchanged endpoint → no retry" guard
+  // wedged the whole typed-editor surface, and the agent saw bridge_offline
+  // even though the bridge was healthy and curl worked fine.
+  const s = makeSandbox();
+  const toolHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      if (req.url?.startsWith("/tools/")) {
+        toolHits.count++;
+        if (toolHits.count === 1) {
+          // First POST: hard-reset the socket BEFORE responding. The client's
+          // fetch throws a TypeError ("fetch failed") → connection-class failure.
+          // req.socket.destroy (not res.destroy) reliably aborts the client's
+          // fetch; res.destroy can leave the socket half-open and hang the
+          // client until its timeout.
+          req.socket.destroy();
+          return;
+        }
+        // Second POST: succeed (DIRECT_RESPONSE-style body).
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      // /ping answers idle 200 so recovery returns null ("recovered") fast.
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: REFRESH_PROJECT,
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    // Exactly two tool POSTs — the first reset, the retry succeeded. Pre-fix
+    // this was 1 POST and a bridge_offline result (the wedge).
+    assert.equal(
+      toolHits.count,
+      2,
+      `expected exactly two tool POSTs (reset then retry), got ${toolHits.count}`,
+    );
+    assert.equal(result.isError, false, "retry against the same endpoint must succeed");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("shouldRetryPostAfterFailure: unit cases for the connection-vs-timeout retry policy", () => {
+  // Pure unit test of the retry decision — fast and exhaustive, complementing
+  // the connection-failure integration test above. Driving a real response-
+  // timeout through postTool takes 40s (the fetch timeout is floored at
+  // BRIDGE_DEFAULT_TIMEOUT_MS + slack), so the four discriminating cases are
+  // covered here on the pure helper instead.
+  //
+  // TypeError   = connection failure (socket never connected / reset before the
+  //               body flushed / ECONNREFUSED). No bytes reached the server →
+  //               retry is always safe.
+  // AbortError  = response timeout (connected, server still processing). A side
+  //               effect may have happened → only retry when endpoint changed.
+  const typeErr = new TypeError("fetch failed");
+  const abortErr = new DOMException("The operation was aborted", "AbortError");
+  const otherErr = new Error("something else");
+
+  // Unchanged endpoint: connection failure retries, timeout/other does not.
+  assert.equal(shouldRetryPostAfterFailure(typeErr, false), true);
+  assert.equal(shouldRetryPostAfterFailure(abortErr, false), false);
+  assert.equal(shouldRetryPostAfterFailure(otherErr, false), false);
+
+  // Endpoint changed (Unity restart → new bridge never saw the POST): always
+  // retry regardless of failure class — a restart makes the retry safe even for
+  // a response timeout, because the new listener never received the Work.
+  assert.equal(shouldRetryPostAfterFailure(typeErr, true), true);
+  assert.equal(shouldRetryPostAfterFailure(abortErr, true), true);
+  assert.equal(shouldRetryPostAfterFailure(otherErr, true), true);
+});
+
+test("M10: postTool retry recursion is bounded when POSTs keep failing but /ping answers", async () => {
+  // Regression for the unbounded postTool → handlePostFailure → postTool loop.
+  // shouldRetryPostAfterFailure returns true for every TypeError (a connection
+  // failure is always safe to retry), so a bridge whose /ping answers during
+  // recovery but whose /tools/* POSTs always socket-reset previously re-POSTed
+  // the mutation forever. The fix threads an attempt counter through postTool
+  // and caps the recursion at 1 + transientRetryAttempts (4 by default).
+  //
+  // The stub: /ping answers idle 200 (so handleTransientOffline returns null
+  // — "recovered" — fast, exercising the outer re-POST path), and EVERY /tools/*
+  // POST hard-resets the socket (req.socket.destroy → undici throws TypeError).
+  // We count the POSTs and assert the client stops at the budget and surfaces
+  // bridge_offline instead of looping indefinitely.
+  const s = makeSandbox();
+  const toolHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      if (req.url?.startsWith("/tools/")) {
+        toolHits.count++;
+        // Every POST resets the socket before any bytes flush → TypeError on
+        // the client → connection-class failure → retried while budget remains.
+        req.socket.destroy();
+        return;
+      }
+      // /ping answers idle 200 so recovery returns null ("recovered") fast and
+      // the outer postTool retry path runs (the path M10 bounds).
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: REFRESH_PROJECT,
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+
+    // Budget is 1 initial attempt + transientRetryAttempts (default 3) = 4.
+    // The POST count must equal the budget exactly — more means the loop is
+    // unbounded (the bug); fewer means the bound short-circuits recovery.
+    assert.equal(
+      toolHits.count,
+      4,
+      `expected exactly 4 tool POSTs (1 initial + 3 retries), got ${toolHits.count}`,
+    );
+    // The terminal result is the bridge_offline surface (NOT a hang).
+    assert.equal(result.isError, true, "exhausted retries must surface an error");
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_offline");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("refresh: env-port override disables lock refresh", async () => {
+  // When UNITY_OPEN_MCP_BRIDGE_PORT (passed as envPort) pins the endpoint,
+  // refreshEndpointFromLock must be a no-op even if the lock points elsewhere.
+  // The client stays on the env port; a lock rewrite must NOT redirect it.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub(countingIdleHandler({ count: 0 }));
+    // Lock points at a DIFFERENT port, but envPort pins the client to the stub.
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", 1);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      undefined,
+      REFRESH_PROJECT,
+      undefined,
+      bridge.port, // envPort override — authoritative
+    );
+    // Direct call: a ping against the env-pinned port must succeed despite the
+    // lock claiming port 1.
+    const live = await client.isLiveAvailable();
+    assert.equal(live, true, "env-port override keeps the client on the stub port");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+// ----- Direct-response envelope-shape routing (entry 2026-07-02-b real cause) -----
+//
+// The bridge returns TWO /tools/* response shapes:
+//   1. Mutation envelope  { mutation: { success, ... }, gate: {...} } for gate-
+//      tracked mutating tools.
+//   2. Direct body         the tool's own JSON (e.g. { status, count, tags })
+//      for read-only / state-only tools the bridge classifies as
+//      DirectResponseTools (~80: editor_get_tags, asmdef_list, shader_list_all,
+//      scene_list_opened, material_get_properties, ...).
+//
+// postTool previously routed off a hardcoded DIRECT_RESPONSE_TOOLS set that was
+// ~60 entries behind the bridge's set. Tools missing from it fell through to
+// deriveIsError(body), which dereferenced body.mutation.success — undefined for
+// a direct body → TypeError. That thrown TypeError landed in the connection-
+// recovery catch block, surfacing a misleading bridge_offline (and, with the
+// entry-2026-07-02-b retry change, looping). The fix: detect the envelope shape
+// from the body itself (presence of a top-level `mutation` object), so the
+// hardcoded set is no longer the routing authority. These tests pin both shapes.
+
+/**
+ * Bridge stub that serves idle /ping and a DIRECT body (no `mutation` field)
+ * for /tools/*, recording how many tool POSTs it received. The direct body
+ * shape is what ~80 read-only typed-editor tools return.
+ */
+function directBodyHandler(
+  toolHits: { count: number },
+): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
+    if (req.url?.startsWith("/tools/")) toolHits.count++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/ping") {
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: REFRESH_PROJECT,
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+      return;
+    }
+    // Direct body: the tool's own JSON, NO mutation/gate envelope. This is the
+    // shape that broke before the fix (deriveIsError threw on missing mutation).
+    res.end(JSON.stringify({ status: "ok", count: 7, tags: ["Untagged", "Player"] }));
+  };
+}
+
+test("envelope shape: direct body (no mutation field) is returned verbatim, no loop", async () => {
+  // A tool NOT in the DIRECT_RESPONSE_TOOLS allowlist that returns a direct body
+  // (editor_get_tags shape). postTool must route it as a direct response based
+  // on the BODY, return it verbatim, and post exactly ONE POST (no retry loop).
+  // Pre-fix this surfaced bridge_offline (the thrown TypeError hit the catch).
+  const s = makeSandbox();
+  const toolHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub(directBodyHandler(toolHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    // editor_get_tags is NOT in DIRECT_RESPONSE_TOOLS but the bridge returns a
+    // direct body for it. Must succeed and post exactly once.
+    const result = await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.equal(result.isError, false, "direct body must not be an error");
+    assert.equal(
+      toolHits.count,
+      1,
+      `expected exactly one tool POST (no retry/loop), got ${toolHits.count}`,
+    );
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.status, "ok");
+    assert.equal(body.count, 7);
+    assert.deepEqual(body.tags, ["Untagged", "Player"]);
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("envelope shape: mutation body is routed through deriveIsError", async () => {
+  // A mutating tool that returns a proper mutation envelope. postTool must route
+  // it through deriveIsError and surface the gate envelope. Regression guard
+  // that the shape-detection change did not break the mutation path.
+  const s = makeSandbox();
+  const toolHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      if (req.url?.startsWith("/tools/")) toolHits.count++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // Full mutation envelope with a clean gate delta.
+      res.end(
+        JSON.stringify({
+          mutation: { success: true, output: { ok: true }, error: null },
+          gate: {
+            mode: "enforce",
+            skipped: false,
+            validation: { passed: true },
+            delta: { newErrors: 0, newWarnings: 0 },
+          },
+          agentNextSteps: [],
+        }),
+      );
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_gameobject_create", {
+      name: "X",
+      paths_hint: ["Assets"],
+    });
+    assert.equal(result.isError, false, "clean mutation envelope is not an error");
+    assert.equal(toolHits.count, 1);
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.mutation.success, true);
+    assert.equal(body.gate.mode, "enforce");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("envelope shape: mutation body with newErrors is an error", async () => {
+  // deriveIsError must still flag a mutation envelope whose gate delta reports
+  // new errors, even after the shape-detection + defensive hardening change.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          mutation: { success: true, output: {}, error: null },
+          gate: {
+            mode: "enforce",
+            skipped: false,
+            validation: { passed: false },
+            delta: { newErrors: 2, newWarnings: 0 },
+          },
+          agentNextSteps: [],
+        }),
+      );
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_gameobject_create", {
+      name: "X",
+      paths_hint: ["Assets"],
+    });
+    assert.equal(result.isError, true, "gate delta with newErrors must be an error");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+// ----- Malformed bridge body (specs/feedback.md entry 2026-07-03-c) -----
+//
+// When the bridge returns HTTP 200 with a body that is NOT valid JSON AND has
+// substantial content (the case that motivated the fix: an execute_csharp
+// snippet whose OutputSerializer output was corrupted by a TypeLoadException
+// mid-walk, interpolated raw into the gate envelope), JSON.parse rejects.
+// Previously postTool's direct-body fallback silently degraded to
+// isError:false with an empty `{}` — a fake success. For compile-reload
+// tools, annotateCompileVerify (gated on !result.isError) then stamped
+// `_compileVerify` onto the `{}`, producing a malformed envelope
+// `{"_compileVerify":{...}}` with NO `mutation` object —
+// violating the documented contract. The fix: surface a structured
+// `bridge_response_unparsable` error instead so the failure is visible and the
+// annotation never runs on a body that lost its mutation block.
+
+test("malformed body: compile-reload tool surfaces as error and is NOT annotated with _compileVerify", async () => {
+  // execute_csharp is a compile-reload tool. The bridge returns 200 with a body
+  // that is not valid JSON (unbalanced braces — mirroring the real failure:
+  // OutputSerializer truncating mid-walk). postTool must surface a structured
+  // error, and because isError is true, annotateCompileVerify must NOT stamp
+  // _compileVerify onto the body. (M4 additionally excludes execute_csharp
+  // from the annotation target set entirely, so this holds a fortiori; the
+  // isError guard is still the load-bearing assertion for the reliably-
+  // recompiling compile-reload tools that remain annotated.)
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // Malformed: unbalanced JSON. res.json() will reject on the client side.
+      res.end('{"mutation":{"success":true,"output":{"broken":');
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_execute_csharp", {
+      code: "return 1;",
+    });
+    assert.equal(
+      result.isError,
+      true,
+      "malformed bridge body must surface as an error, not a fake success",
+    );
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(
+      body.error.code,
+      "bridge_response_unparsable",
+      "must carry the machine-readable unparsable-body code",
+    );
+    // The body must NOT carry a _compileVerify annotation — that was the
+    // signature of the bug (an envelope with _compileVerify but no mutation).
+    assert.equal(
+      body._compileVerify,
+      undefined,
+      "annotateCompileVerify must not run on an errored result",
+    );
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("malformed body: non-compile-reload tool surfaces as error", async () => {
+  // A read-only tool (lifecycle 'none') whose body fails to parse must also
+  // surface as a structured error — the guard is not compile-reload-specific.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // Garbage bytes, not JSON at all.
+      res.end("<<<not json>>>");
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.equal(result.isError, true, "garbage body must surface as an error");
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_response_unparsable");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("malformed body: direct-body tool with valid JSON still succeeds (regression guard)", async () => {
+  // The unparsable-body guard must NOT regress the direct-body success path:
+  // a tool whose body parses cleanly (even when it has no `mutation` field)
+  // must still return isError:false verbatim. This pins the boundary between
+  // "parsed === null → error" and "parsed !== null → direct body".
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ tags: ["Untagged", "Player"] }));
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.equal(result.isError, false, "valid direct body must still succeed");
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.deepEqual(body.tags, ["Untagged", "Player"]);
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+// ----- Empty body on a compile-reload tool (specs/feedback.md 2026-07-05) -----
+//
+// The reload-vs-corruption split: a compile-reload tool that triggers a domain
+// reload mid-response tears down the bridge's HTTP socket, so the agent
+// observes HTTP 200 with an EMPTY body (no Content-Length / chunk completing).
+// The mutation almost certainly committed (reimport_package / asmdef_* /
+// package_add all commit before the reload), so framing this as
+// bridge_response_unparsable would mislead the agent into suspecting
+// corruption. Instead surface a typed triggered_reload outcome that tells the
+// agent to verify post-state rather than retry blindly.
+
+test("empty body on compile-reload tool surfaces as triggered_reload, not unparsable", async () => {
+  // reimport_package is a compile-reload tool. The bridge returns 200 with an
+  // EMPTY body (the signature of a domain reload tearing down the socket
+  // mid-response). postTool must surface triggered_reload (isError:false), not
+  // bridge_response_unparsable — the mutation likely committed.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // Empty body — the hallmark of a socket torn down mid-response.
+      res.end("");
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_reimport_package", {
+      package_id: "com.seokh1213.unity-open-mcp-bridge",
+    });
+    assert.equal(
+      result.isError,
+      false,
+      "empty body on a compile-reload tool is triggered_reload, not an error",
+    );
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.status, "triggered_reload");
+    assert.equal(body.triggeredReload, true);
+    assert.equal(body._route.outcome, "triggered_reload");
+    // The hint must tell the agent NOT to retry blindly (it would re-run the
+    // mutation) and to verify post-state instead.
+    assert.ok(
+      body.message.includes("do NOT retry blindly"),
+      "message must warn against a blind retry",
+    );
+    assert.ok(
+      body.agentNextSteps.some((s: string) => s.includes("editor_status")),
+      "agentNextSteps must point at editor_status / bridge_status",
+    );
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("empty body on NON-compile-reload tool still surfaces as bridge_response_unparsable", async () => {
+  // The reload split is gated on lifecycle === compile-reload. A read-only
+  // tool whose body is empty is genuine corruption (the bridge should always
+  // return a body for these), so it must still surface the unparsable-body
+  // error.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      res.end("");
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.equal(
+      result.isError,
+      true,
+      "empty body on a non-compile-reload tool is genuine corruption",
+    );
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_response_unparsable");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("whitespace-only body on compile-reload tool still counts as triggered_reload", async () => {
+  // A torn-down socket can deliver a stray newline or whitespace before the
+  // connection drops. The reload detector must treat whitespace-only as empty
+  // (trim before the length check) so the agent still gets triggered_reload.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      res.end("\n  \n");
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_asmdef_modify", {
+      asset_path: "Assets/test.asmdef",
+      add_references: ["Test"],
+      paths_hint: ["Assets/test.asmdef"],
+    });
+    assert.equal(result.isError, false, "whitespace-only body trims to empty");
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.status, "triggered_reload");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("substantial corrupt body on compile-reload tool STILL surfaces as unparsable", async () => {
+  // The 2026-07-03-c contract is preserved: a SUBSTANTIAL unparseable body on
+  // a compile-reload tool is still treated as corruption (OutputSerializer
+  // failure / truncated envelope), NOT triggered_reload. Only an empty body
+  // is the reload signature.
+  const s = makeSandbox();
+  try {
+    const bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // Substantial corrupt body — half-written envelope from a serialization
+      // failure. NOT the empty-body reload signature.
+      res.end('{"mutation":{"success":true,"output":{"broken":');
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_execute_csharp", {
+      code: "return 1;",
+    });
+    assert.equal(
+      result.isError,
+      true,
+      "substantial corrupt body is still an error, even on a compile-reload tool",
+    );
+    const body = JSON.parse((result.content[0] as { text: string }).text);
+    assert.equal(body.error.code, "bridge_response_unparsable");
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+// ----- M31-optimizations Plan 1 / H1 — PingCache short-circuits ensureReady -----
+//
+// ensureReady() used to fire `GET /ping` before every tool POST, doubling
+// perceived latency even though a PingCache existed and was updated on every
+// successful probe. The fix consults pingCache.fresh() first: a fresh,
+// connected, idle snapshot short-circuits the probe. A stale / compiling /
+// disconnected snapshot falls through to the existing network path. These
+// tests assert both halves via an injected /ping hit counter.
+
+/**
+ * Bridge stub that serves idle 200 /ping + a direct body on /tools/*, and
+ * counts every /ping it serves. Used to assert ensureReady's short-circuit
+ * behavior: a fresh PingCache snapshot → zero /ping probes on the next call.
+ */
+function pingCountingIdleHandler(
+  pingHits: { count: number },
+): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
+    if (req.url === "/ping") pingHits.count++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/ping") {
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: REFRESH_PROJECT,
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  };
+}
+
+test("H1: a second tool call within the TTL issues ZERO /ping probes (cache hit)", async () => {
+  // The first call probes /ping (cache cold) and records the snapshot. The
+  // second call within the TTL must short-circuit ensureReady via
+  // pingCache.fresh() — zero /ping probes on the second call.
+  const s = makeSandbox();
+  const pingHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub(pingCountingIdleHandler(pingHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    // First call — cache cold, one /ping expected.
+    await client.route("unity_open_mcp_editor_get_tags", {});
+    const afterFirst = pingHits.count;
+    assert.equal(
+      afterFirst,
+      1,
+      `first call (cold cache) must issue exactly one /ping, got ${afterFirst}`,
+    );
+
+    // Second call immediately after — cache fresh, must short-circuit.
+    await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.equal(
+      pingHits.count,
+      afterFirst,
+      "second call within TTL must issue ZERO additional /ping probes",
+    );
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("H1: a `compiling` cache snapshot forces a fresh /ping probe (never short-circuit)", async () => {
+  // Record a `compiling=true` snapshot directly into the cache, then call.
+  // pingCache.fresh() must return null on a compiling snapshot, so ensureReady
+  // falls through to the network probe exactly as before.
+  const s = makeSandbox();
+  const pingHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub(pingCountingIdleHandler(pingHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const cache = new PingCache();
+    // Pre-seed a compiling snapshot that would short-circuit if fresh() did
+    // not check the compiling flag.
+    cache.record({
+      connected: true,
+      projectPath: REFRESH_PROJECT,
+      unityVersion: "6000.0.0f1",
+      bridgeVersion: "0.1.0",
+      mode: "live",
+      compiling: true,
+      isPlaying: false,
+    });
+    const client = new LiveClient(
+      bridge.port,
+      cache,
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.ok(
+      pingHits.count >= 1,
+      "a compiling snapshot must force a fresh /ping probe (not short-circuit)",
+    );
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("H1: a disconnected cache snapshot forces a fresh /ping probe", async () => {
+  // Record a `connected=false` snapshot; fresh() must return null so the
+  // probe runs and recovery (bridge reconnects) is observed.
+  const s = makeSandbox();
+  const pingHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub(pingCountingIdleHandler(pingHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const cache = new PingCache();
+    cache.record({
+      connected: false,
+      projectPath: REFRESH_PROJECT,
+      unityVersion: "6000.0.0f1",
+      bridgeVersion: "0.1.0",
+      mode: "live",
+      compiling: false,
+      isPlaying: false,
+    });
+    const client = new LiveClient(
+      bridge.port,
+      cache,
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    await client.route("unity_open_mcp_editor_get_tags", {});
+    assert.ok(
+      pingHits.count >= 1,
+      "a disconnected snapshot must force a fresh /ping probe",
+    );
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("H1: POST-path 503 / transient-offline handling unchanged when the cache was used for the pre-flight", async () => {
+  // Regression guard: a cache-hit short-circuit must not bypass the POST
+  // path's own 503 handling. After a cache-hit pre-flight, a 503 from the
+  // POST must still route through waitForCompile (the bridge "compiling"
+  // signal). The test forces a 503 on the FIRST /tools POST, then flips the
+  // bridge to idle so the compile-wait settles and the call succeeds.
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  // Pin the compile poll interval small so waitForCompile settles fast once
+  // the bridge flips to idle (default is 1s; we want sub-100ms).
+  const prevPollInterval = process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+  process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = "20";
+  try {
+    bridge = await startBridgeStub((req, res) => {
+      // IMPORTANT: branch on URL BEFORE writeHead so the 503 path does not
+      // race a 200 header write (which would throw "headers already sent"
+      // and corrupt the response).
+      if (req.url === "/ping") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            connected: false,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            // /ping must report the bridge as STILL COMPILING until the flip
+            // below. waitForCompile polls /ping and only settles when
+            // `!compiling && connected`; if /ping reported idle from the start
+            // it would settle on its first ~poll tick and the re-POST (issued
+            // with retryOn503=false) would race ahead of the idle flip and hit
+            // the still-503 POST handler. Reporting compiling here keeps the
+            // compile-wait open until the flip, matching the test's intent
+            // ("flips the bridge to idle so the compile-wait settles").
+            compiling: true,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // First POST → 503 (bridge compiling). The client must enter
+      // waitForCompile, which polls /ping; the flip below clears the 503 by
+      // swapping in idleOkHandler so the re-POST succeeds.
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ connected: false, compiling: true }));
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+
+    const cache = new PingCache();
+    // Pre-seed a fresh ready snapshot so ensureReady short-circuits (the
+    // scenario under test: pre-flight was cache-served).
+    cache.record({
+      connected: true,
+      projectPath: REFRESH_PROJECT,
+      unityVersion: "6000.0.0f1",
+      bridgeVersion: "0.1.0",
+      mode: "live",
+      compiling: false,
+      isPlaying: false,
+    });
+    const client = new LiveClient(
+      bridge.port,
+      cache,
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    // Flip the bridge to idle-ok shortly so waitForCompile settles and the
+    // re-POST succeeds.
+    const flip = setTimeout(() => bridge!.setHandler(idleOkHandler), 50);
+
+    const result = await client.route("unity_open_mcp_validate_edit", {
+      paths: ["Assets"],
+    });
+    clearTimeout(flip);
+    assert.equal(
+      result.isError,
+      false,
+      "503 from the POST must route through waitForCompile and recover (cache-hit pre-flight does not change POST handling)",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevPollInterval === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = prevPollInterval;
+    disposeSandbox(s);
+  }
+});
+
+// ----- M31-optimizations Plan 1 / M3 — TTL cache for listBridgeTools -----
+//
+// The meta-tools re-fetched `GET /tools` per call. The TTL cache collapses
+// that: two calls within the window share one fetch; a call after the window
+// refetches; a transient-offline signal invalidates so the next call refetches
+// even within the window. Tests pin all three behaviors via a /tools counter.
+
+function toolsCountingHandler(
+  toolsHits: { count: number },
+): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
+    if (req.url === "/tools") toolsHits.count++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/ping") {
+      res.end(
+        JSON.stringify({
+          connected: true,
+          projectPath: REFRESH_PROJECT,
+          unityVersion: "6000.0.0f1",
+          bridgeVersion: "0.1.0",
+          mode: "live",
+          compiling: false,
+          isPlaying: false,
+        }),
+      );
+      return;
+    }
+    if (req.url === "/tools") {
+      res.end(
+        JSON.stringify({
+          tools: ["unity_open_mcp_ping"],
+          groups: [],
+        }),
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  };
+}
+
+test("M3: two listBridgeTools calls within the TTL issue ONE /tools GET (cache hit)", async () => {
+  const s = makeSandbox();
+  const toolsHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub(toolsCountingHandler(toolsHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const first = await client.listBridgeTools();
+    assert.ok(first);
+    const afterFirst = toolsHits.count;
+    assert.equal(afterFirst, 1, "first call fetches /tools");
+
+    const second = await client.listBridgeTools();
+    assert.ok(second);
+    assert.equal(
+      toolsHits.count,
+      afterFirst,
+      "second call within TTL must reuse the cache (zero extra /tools GETs)",
+    );
+    await bridge.close();
+  } finally {
+    disposeSandbox(s);
+  }
+});
+
+test("M3: a call after TTL expiry issues a fresh /tools GET", async () => {
+  // Disable the env override so the default TTL applies, then drive the cache
+  // with a 0 TTL via the public API surface indirectly: the simplest way to
+  // assert the expiry path is to wait it out, but that adds minutes to the
+  // suite. Instead assert via the cache unit test (bridge-tools-cache.test.ts)
+  // and here assert the contract end-to-end: with a 0 TTL env override, every
+  // call hits the network.
+  const prev = process.env.UNITY_OPEN_MCP_TOOLS_CACHE_TTL_MS;
+  process.env.UNITY_OPEN_MCP_TOOLS_CACHE_TTL_MS = "0";
+  const s = makeSandbox();
+  const toolsHits: { count: number } = { count: 0 };
+  try {
+    const bridge = await startBridgeStub(toolsCountingHandler(toolsHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    await client.listBridgeTools();
+    await client.listBridgeTools();
+    assert.equal(
+      toolsHits.count,
+      2,
+      "a 0 TTL disables caching — every call fetches (this is the same code path as a TTL expiry)",
+    );
+    await bridge.close();
+  } finally {
+    if (prev === undefined) delete process.env.UNITY_OPEN_MCP_TOOLS_CACHE_TTL_MS;
+    else process.env.UNITY_OPEN_MCP_TOOLS_CACHE_TTL_MS = prev;
+    disposeSandbox(s);
+  }
+});
+
+test("M3: a transient-offline signal invalidates the cache (next call refetches within TTL)", async () => {
+  // Warm the cache via listBridgeTools, verify a second call within the TTL
+  // is served from cache (no fetch), then trigger a transient-offline signal
+  // by routing a tool call when the bridge listener has been closed. The
+  // resulting handleTransientOffline invalidates the cache. The next
+  // listBridgeTools call must refetch — which we drive by re-establishing
+  // the bridge on the SAME port via a deterministic-port stub.
+  //
+  // To keep the test deterministic about the port, we DON'T use the
+  // random-port startBridgeStub; instead we toggle the SAME stub between
+  // "responding" and "connection-reset" states. A connection-reset on /ping
+  // drives handleTransientOffline (ECONNREFUSED-equivalent), invalidating
+  // the cache without losing the listener.
+  const s = makeSandbox();
+  const toolsHits: { count: number } = { count: 0 };
+  let bridge: BridgeStub | null = null;
+  // Retry + compile tunables resolved at construction — pin small.
+  const prevAttempts = process.env.UNITY_OPEN_MCP_TRANSIENT_RETRY_ATTEMPTS;
+  const prevBackoff = process.env.UNITY_OPEN_MCP_TRANSIENT_BACKOFF_MS;
+  const prevPollInterval = process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+  process.env.UNITY_OPEN_MCP_TRANSIENT_RETRY_ATTEMPTS = "1";
+  process.env.UNITY_OPEN_MCP_TRANSIENT_BACKOFF_MS = "5";
+  process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = "10";
+  try {
+    bridge = await startBridgeStub(toolsCountingHandler(toolsHits));
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    // 1) Warm the cache.
+    await client.listBridgeTools();
+    assert.equal(toolsHits.count, 1, "warm-up fetched /tools");
+
+    // 2) Second call within TTL — served from cache (no fetch).
+    await client.listBridgeTools();
+    assert.equal(
+      toolsHits.count,
+      1,
+      "second call within TTL is served from cache",
+    );
+
+    // 3) Flip the bridge to "always connection-reset" so the next /ping
+    //    throws — driving handleTransientOffline, which invalidates the
+    //    cache as a side effect.
+    bridge.setHandler((_req, res) => {
+      // Destroy the socket WITHOUT responding — the client's fetch throws a
+      // TypeError ("fetch failed"), which is the ECONNREFUSED-equivalent that
+      // handleTransientOffline classifies as a transient refusal.
+      res.socket?.destroy();
+    });
+    await client
+      .route("unity_open_mcp_editor_get_tags", {})
+      .catch(() => undefined);
+
+    // 4) Restore the bridge and call listBridgeTools again. The cache was
+    //    invalidated, so this MUST refetch even though the TTL has not
+    //    elapsed.
+    bridge.setHandler(toolsCountingHandler(toolsHits));
+    await client.listBridgeTools();
+    assert.ok(
+      toolsHits.count > 1,
+      "after a transient-offline signal, the cache must be invalidated and the next call refetches",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevAttempts === undefined) delete process.env.UNITY_OPEN_MCP_TRANSIENT_RETRY_ATTEMPTS;
+    else process.env.UNITY_OPEN_MCP_TRANSIENT_RETRY_ATTEMPTS = prevAttempts;
+    if (prevBackoff === undefined) delete process.env.UNITY_OPEN_MCP_TRANSIENT_BACKOFF_MS;
+    else process.env.UNITY_OPEN_MCP_TRANSIENT_BACKOFF_MS = prevBackoff;
+    if (prevPollInterval === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = prevPollInterval;
+    disposeSandbox(s);
+  }
+});
+
+test("M3: captureCompileSnapshot bypasses the TTL cache (compile-verify needs the real count)", async () => {
+  // Regression guard: captureCompileSnapshot uses fetchBridgeToolsNow to
+  // bypass the cache so the no-op-vs-real compile detector sees the actual
+  // post-recompile count. We assert the OBSERVABLE property: a compile-reload
+  // tool call hits /tools (the snapshot fetch), even when listBridgeTools
+  // would have served the same inventory from cache. If a future change made
+  // captureCompileSnapshot consult the cache, this test would fail because
+  // the compile-reload call would not add a /tools hit beyond the warm-up.
+  //
+  // M4 — drive script_write (a compile-reload tool that RELIABLY triggers a
+  // recompile, so it is in the annotation target set). execute_csharp is no
+  // longer annotated (its normal success compiles nothing, so the no-op
+  // detector fired a false positive on every call). The handler counts
+  // /tools hits and returns a small-but-valid direct body for the tool POST.
+  const s = makeSandbox();
+  const toolsHits: { count: number } = { count: 0 };
+  let bridge: BridgeStub | null = null;
+  // Compile-reload tools have a generous compile-wait; pin it small so the
+  // test does not block on a 503 (the handler never returns 503 here, but
+  // the tunable is read at construction so we set it defensively).
+  const prevCompileWait = process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+  const prevPollInterval = process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+  process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = "1000";
+  process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = "50";
+  try {
+    bridge = await startBridgeStub((req, res) => {
+      if (req.url === "/tools") toolsHits.count++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/tools") {
+        res.end(JSON.stringify({ tools: ["unity_open_mcp_ping"], groups: [] }));
+        return;
+      }
+      // script_write POST: a valid direct body so shapeToolResult succeeds.
+      res.end(JSON.stringify({ ok: true, path: "Assets/Foo.cs", written: true }));
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    // Prime the cache with one normal call.
+    await client.listBridgeTools();
+    const hitsAfterWarm = toolsHits.count;
+    assert.equal(hitsAfterWarm, 1);
+
+    // A reliably-recompiling compile-reload tool captures a before-snapshot
+    // via fetchBridgeToolsNow — must NOT be served from cache.
+    await client.route("unity_open_mcp_script_write", {
+      path: "Assets/Foo.cs",
+      content: "public class Foo {}",
+    });
+    assert.ok(
+      toolsHits.count > hitsAfterWarm,
+      "captureCompileSnapshot must bypass the cache (the compile-verify detector needs the real count)",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCompileWait === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = prevCompileWait;
+    if (prevPollInterval === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = prevPollInterval;
+    disposeSandbox(s);
+  }
+});
+
+// M4 — execute_csharp / invoke_method / execute_menu are classified
+// compile-reload on the recovery axis (the invoked code CAN trigger a
+// reload), but most invocations compile nothing. The compile-verify
+// annotation must NOT run for them: the no-op detector would fire a false
+// `compile_noop` on every call (e.g. `execute_csharp {code:"return 42;"}`).
+test("M4: execute_csharp is NOT annotated with _compileVerify (no reliable recompile)", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCompileWait = process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+  const prevPollInterval = process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+  process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = "1000";
+  process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = "50";
+  try {
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/tools") {
+        res.end(JSON.stringify({ tools: ["unity_open_mcp_ping"], groups: [] }));
+        return;
+      }
+      // execute_csharp POST returns a trivial success.
+      res.end(JSON.stringify({ ok: true, value: 42 }));
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_execute_csharp", {
+      code: "return 42;",
+    });
+    assert.equal(result.isError, false);
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.equal(
+      body._compileVerify,
+      undefined,
+      "execute_csharp must not carry a compile_noop annotation (its normal success compiles nothing)",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCompileWait === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = prevCompileWait;
+    if (prevPollInterval === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = prevPollInterval;
+    disposeSandbox(s);
+  }
+});
+
+test("M4: invoke_method is NOT annotated with _compileVerify (no reliable recompile)", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCompileWait = process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+  const prevPollInterval = process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+  process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = "1000";
+  process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = "50";
+  try {
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/tools") {
+        res.end(JSON.stringify({ tools: ["unity_open_mcp_ping"], groups: [] }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, returned: null }));
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_invoke_method", {
+      type_name: "UnityEngine.Time",
+      method_name: "get_time",
+      is_static: true,
+    });
+    assert.equal(result.isError, false);
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.equal(
+      body._compileVerify,
+      undefined,
+      "invoke_method must not carry a compile_noop annotation (its normal success compiles nothing)",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCompileWait === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = prevCompileWait;
+    if (prevPollInterval === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = prevPollInterval;
+    disposeSandbox(s);
+  }
+});
+
+test("M4: execute_menu is NOT annotated with _compileVerify (no reliable recompile)", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCompileWait = process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+  const prevPollInterval = process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+  process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = "1000";
+  process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = "50";
+  try {
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: REFRESH_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/tools") {
+        res.end(JSON.stringify({ tools: ["unity_open_mcp_ping"], groups: [] }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, executed: true }));
+    });
+    plantLock(s, REFRESH_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      REFRESH_PROJECT,
+    );
+
+    const result = await client.route("unity_open_mcp_execute_menu", {
+      menu_path: "Assets/Refresh",
+    });
+    assert.equal(result.isError, false);
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.equal(
+      body._compileVerify,
+      undefined,
+      "execute_menu must not carry a compile_noop annotation (its normal success compiles nothing)",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCompileWait === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_WAIT_MS = prevCompileWait;
+    if (prevPollInterval === undefined) delete process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS;
+    else process.env.UNITY_OPEN_MCP_COMPILE_POLL_INTERVAL_MS = prevPollInterval;
+    disposeSandbox(s);
+  }
+});
+
+// ----- feedback-fable-04-08 §5 — `_staleDomain` annotation on execute_csharp /
+// invoke_method. When a source .cs is newer than the newest ScriptAssemblies
+// DLL, the snippet ran against the pre-edit assembly; shapeToolResult attaches
+// an additive `_staleDomain` field so the agent re-invokes after a recompile
+// instead of trusting results from code that has not been loaded.
+
+const STALE_DOMAIN_PROJECT = "/test/StaleDomainGame";
+
+/**
+ * Plant a ScriptAssemblies DLL + an Assets source file under the sandbox at
+ * the given mtimes (ms). detectStaleAssembly flags staleness when the source
+ * mtime is newer than the newest DLL mtime.
+ */
+function plantStaleAssemblyFixture(
+  s: Sandbox,
+  dllMtimeMs: number,
+  sourceMtimeMs: number,
+): void {
+  const dllDir = join(s.dir, "proj", "Library", "ScriptAssemblies");
+  mkdirSync(dllDir, { recursive: true });
+  const srcDir = join(s.dir, "proj", "Assets", "Scripts");
+  mkdirSync(srcDir, { recursive: true });
+  const dllPath = join(dllDir, "Test.dll");
+  const srcPath = join(srcDir, "Foo.cs");
+  writeFileSync(dllPath, "pe");
+  writeFileSync(srcPath, "// source");
+  const setMtime = (p: string, ms: number): void => {
+    const sec = Math.floor(ms / 1000);
+    const frac = (ms % 1000) / 1000;
+    try {
+      utimesSync(p, sec + frac, sec + frac);
+    } catch {
+      /* best-effort */
+    }
+  };
+  setMtime(dllPath, dllMtimeMs);
+  setMtime(srcPath, sourceMtimeMs);
+}
+
+test("feedback-fable-04-08 §5: execute_csharp carries _staleDomain when a source .cs is newer than the DLL", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCacheTtl = process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+  // Disable the cache so the scan always runs (deterministic, no TTL races).
+  process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = "0";
+  try {
+    plantStaleAssemblyFixture(s, 1000, 5000); // DLL old, source new → stale
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: STALE_DOMAIN_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // execute_csharp returns a direct (non-mutation) success body.
+      res.end(JSON.stringify({ value: 42 }));
+    });
+    plantLock(s, STALE_DOMAIN_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      join(s.dir, "proj"),
+    );
+
+    const result = await client.route("unity_open_mcp_execute_csharp", {
+      code: "return 42;",
+      paths_hint: ["Assets/Scripts/Foo.cs"],
+    });
+    assert.equal(result.isError, false);
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.ok(
+      body._staleDomain,
+      "execute_csharp must carry _staleDomain when a source is newer than the DLL",
+    );
+    const stale = body._staleDomain as { hint: string; newerSources: string[] };
+    assert.ok(stale.hint, "_staleDomain.hint is populated");
+    assert.ok(
+      stale.newerSources.length > 0,
+      "_staleDomain.newerSources lists the offending source",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCacheTtl === undefined) delete process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+    else process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = prevCacheTtl;
+    disposeSandbox(s);
+  }
+});
+
+test("feedback-fable-04-08 §5: invoke_method carries _staleDomain when a source .cs is newer than the DLL", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCacheTtl = process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+  process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = "0";
+  try {
+    plantStaleAssemblyFixture(s, 1000, 5000);
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: STALE_DOMAIN_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ returned: null }));
+    });
+    plantLock(s, STALE_DOMAIN_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      join(s.dir, "proj"),
+    );
+
+    const result = await client.route("unity_open_mcp_invoke_method", {
+      type_name: "UnityEngine.Time",
+      method_name: "get_time",
+      is_static: true,
+      paths_hint: ["Assets/Scripts/Foo.cs"],
+    });
+    assert.equal(result.isError, false);
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.ok(
+      body._staleDomain,
+      "invoke_method must carry _staleDomain when a source is newer than the DLL",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCacheTtl === undefined) delete process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+    else process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = prevCacheTtl;
+    disposeSandbox(s);
+  }
+});
+
+test("feedback-fable-04-08 §5: _staleDomain omitted when the assembly is fresh (DLL newer than source)", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCacheTtl = process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+  process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = "0";
+  try {
+    plantStaleAssemblyFixture(s, 5000, 1000); // DLL new, source old → fresh
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: STALE_DOMAIN_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ value: 42 }));
+    });
+    plantLock(s, STALE_DOMAIN_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      join(s.dir, "proj"),
+    );
+
+    const result = await client.route("unity_open_mcp_execute_csharp", {
+      code: "return 42;",
+      paths_hint: ["Assets/Scripts/Foo.cs"],
+    });
+    assert.equal(result.isError, false);
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.equal(
+      body._staleDomain,
+      undefined,
+      "fresh assembly (DLL newer than source) must NOT carry _staleDomain",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCacheTtl === undefined) delete process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+    else process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = prevCacheTtl;
+    disposeSandbox(s);
+  }
+});
+
+test("feedback-fable-04-08 §5: _staleDomain omitted on execute_csharp ERROR responses", async () => {
+  const s = makeSandbox();
+  let bridge: BridgeStub | null = null;
+  const prevCacheTtl = process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+  process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = "0";
+  try {
+    plantStaleAssemblyFixture(s, 1000, 5000); // stale on disk
+    bridge = await startBridgeStub((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/ping") {
+        res.end(
+          JSON.stringify({
+            connected: true,
+            projectPath: STALE_DOMAIN_PROJECT,
+            unityVersion: "6000.0.0f1",
+            bridgeVersion: "0.1.0",
+            mode: "live",
+            compiling: false,
+            isPlaying: false,
+          }),
+        );
+        return;
+      }
+      // An errored snippet carries no domain-relevance signal.
+      res.end(
+        JSON.stringify({ error: { code: "execution_error", message: "boom" } }),
+      );
+    });
+    plantLock(s, STALE_DOMAIN_PROJECT, process.pid, 0, "idle", bridge.port);
+    const client = new LiveClient(
+      bridge.port,
+      new PingCache(),
+      "deadbeef",
+      join(s.dir, "proj"),
+    );
+
+    const result = await client.route("unity_open_mcp_execute_csharp", {
+      code: "throw new System.Exception();",
+      paths_hint: ["Assets/Scripts/Foo.cs"],
+    });
+    const body = JSON.parse(
+      result.content[0]?.type === "text" ? (result.content[0].text as string) : "{}",
+    ) as Record<string, unknown>;
+    assert.equal(
+      body._staleDomain,
+      undefined,
+      "error responses must NOT carry _staleDomain (no domain signal on a failed snippet)",
+    );
+  } finally {
+    if (bridge) await bridge.close();
+    if (prevCacheTtl === undefined) delete process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS;
+    else process.env.UNITY_OPEN_MCP_STALE_ASSEMBLY_TTL_MS = prevCacheTtl;
+    disposeSandbox(s);
+  }
+});

@@ -1,0 +1,11 @@
+/specs/
+/references/
+node_modules/
+dist/
+dist-test/
+**/.idea/**
+*.bak
+*.bak.meta
+.DS_Store
+**/.DS_Store
+**/.zcode/**

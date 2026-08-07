@@ -1,0 +1,360 @@
+#if UNITY_OPEN_MCP_EXT_INPUTSYSTEM
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+namespace UnityOpenMcpBridge.Extensions.InputSystemExt
+{
+    [InitializeOnLoad]
+    internal static class InputSimulationService
+    {
+        [Serializable]
+        private sealed class SequenceEnvelope
+        {
+            public SequenceEvent[] events = Array.Empty<SequenceEvent>();
+        }
+
+        [Serializable]
+        private sealed class SequenceEvent
+        {
+            public double at_seconds;
+            public string control_path;
+            public string value_json;
+        }
+
+        private sealed class RuntimeSequence
+        {
+            public string Id;
+            public double StartedAt;
+            public SequenceEvent[] Events;
+            public int NextIndex;
+            public bool Cancelled;
+            public string Error;
+            public bool Finished => Cancelled || Error != null || NextIndex >= Events.Length;
+        }
+
+        private const int MaximumEvents = 256;
+        private const double MaximumDurationSeconds = 300;
+        private static readonly List<InputDevice> CreatedDevices = new();
+        private static readonly List<RuntimeSequence> Sequences = new();
+
+        static InputSimulationService()
+        {
+            EditorApplication.update += Update;
+            EditorApplication.playModeStateChanged += OnPlayModeChanged;
+            AssemblyReloadEvents.beforeAssemblyReload += Cleanup;
+        }
+
+        internal static string Send(string controlPath, string valueJson, double holdSeconds)
+        {
+            if (!EnsurePlayMode(out var error)) return error;
+            if (double.IsNaN(holdSeconds) || double.IsInfinity(holdSeconds)
+                || holdSeconds < 0 || holdSeconds > MaximumDurationSeconds)
+                return InputSystemJson.Error("invalid_input_duration",
+                    $"hold_seconds must be in 0..{MaximumDurationSeconds}.");
+            if (!TryResolveControl(controlPath, out var control, out var code))
+                return InputSystemJson.Error(code, $"Could not resolve '{controlPath}'.");
+            if (!TryQueue(control, valueJson, out code))
+                return InputSystemJson.Error(code, $"Unsupported value for '{controlPath}'.");
+
+            string sequenceId = null;
+            if (holdSeconds > 0)
+            {
+                sequenceId = Schedule(new[]
+                {
+                    new SequenceEvent
+                    {
+                        at_seconds = holdSeconds,
+                        control_path = controlPath,
+                        value_json = ZeroJson(control)
+                    }
+                });
+            }
+
+            var sb = new StringBuilder(160);
+            sb.Append("\"queued\":true,\"controlPath\":")
+                .Append(InputSystemJson.Esc(controlPath));
+            sb.Append(",\"valueType\":").Append(InputSystemJson.Esc(control.valueType.Name));
+            sb.Append(",\"releaseSequenceId\":")
+                .Append(sequenceId == null ? "null" : InputSystemJson.Esc(sequenceId));
+            return InputSystemJson.Ok(sb.ToString());
+        }
+
+        internal static string PlaySequence(string eventsJson)
+        {
+            if (!EnsurePlayMode(out var error)) return error;
+            var envelope = ParseEvents(eventsJson);
+            if (envelope?.events == null || envelope.events.Length == 0)
+                return InputSystemJson.Error("invalid_events_json",
+                    "events_json must be an array of at_seconds/control_path/value_json objects.");
+            if (envelope.events.Length > MaximumEvents)
+                return InputSystemJson.Error("input_sequence_too_large",
+                    $"A sequence may contain at most {MaximumEvents} events.");
+
+            foreach (var item in envelope.events)
+            {
+                if (item == null || item.at_seconds < 0
+                    || item.at_seconds > MaximumDurationSeconds
+                    || string.IsNullOrWhiteSpace(item.control_path))
+                    return InputSystemJson.Error("invalid_sequence_event",
+                        $"Each event needs a control path and at_seconds in 0..{MaximumDurationSeconds}.");
+                if (!TryResolveControl(item.control_path, out var control, out var code))
+                    return InputSystemJson.Error(code,
+                        $"Could not resolve '{item.control_path}'.");
+                if (!CanParse(control, item.value_json))
+                    return InputSystemJson.Error("input_value_unsupported",
+                        $"Unsupported value for '{item.control_path}'.");
+            }
+
+            var ordered = envelope.events.OrderBy(item => item.at_seconds).ToArray();
+            var id = Schedule(ordered);
+            return InputSystemJson.Ok("\"sequenceId\":" + InputSystemJson.Esc(id)
+                + ",\"eventCount\":" + ordered.Length
+                + ",\"durationSeconds\":"
+                + ordered.Last().at_seconds.ToString("R", CultureInfo.InvariantCulture));
+        }
+
+        internal static string Cancel(string sequenceId)
+        {
+            var sequence = Sequences.LastOrDefault(item => item.Id == sequenceId);
+            if (sequence == null)
+                return InputSystemJson.Error("input_sequence_not_found",
+                    $"No input sequence named '{sequenceId}'.");
+            sequence.Cancelled = true;
+            return InputSystemJson.Ok("\"sequenceId\":" + InputSystemJson.Esc(sequenceId)
+                + ",\"cancelled\":true");
+        }
+
+        internal static string StatusJson()
+        {
+            var active = Sequences.Where(item => !item.Finished).ToArray();
+            var sb = new StringBuilder(192);
+            sb.Append("\"isPlaying\":").Append(EditorApplication.isPlaying ? "true" : "false");
+            sb.Append(",\"activeSequenceCount\":").Append(active.Length);
+            sb.Append(",\"createdDeviceCount\":").Append(CreatedDevices.Count);
+            sb.Append(",\"sequences\":[");
+            for (var index = 0; index < active.Length; index++)
+            {
+                if (index > 0) sb.Append(',');
+                var sequence = active[index];
+                sb.Append("{\"id\":").Append(InputSystemJson.Esc(sequence.Id));
+                sb.Append(",\"nextEvent\":").Append(sequence.NextIndex);
+                sb.Append(",\"eventCount\":").Append(sequence.Events.Length).Append('}');
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+
+        internal static bool TryResolveControl(
+            string controlPath, out InputControl control, out string error)
+        {
+            control = null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(controlPath))
+            {
+                error = "missing_control_path";
+                return false;
+            }
+            control = InputSystem.FindControl(controlPath);
+            if (control != null) return true;
+
+            var open = controlPath.IndexOf('<');
+            var close = controlPath.IndexOf('>');
+            if (open != 0 || close <= 1)
+            {
+                error = "invalid_control_path";
+                return false;
+            }
+            InputDevice device = null;
+            try
+            {
+                var layout = controlPath.Substring(1, close - 1);
+                device = InputSystem.AddDevice(layout);
+                CreatedDevices.Add(device);
+                device.MakeCurrent();
+                control = InputSystem.FindControl(controlPath);
+                if (control != null) return true;
+                RemoveCreatedDevice(device);
+                error = "input_control_not_found";
+                return false;
+            }
+            catch
+            {
+                RemoveCreatedDevice(device);
+                error = "input_device_layout_not_found";
+                return false;
+            }
+        }
+
+        private static SequenceEnvelope ParseEvents(string eventsJson)
+        {
+            if (string.IsNullOrWhiteSpace(eventsJson)) return null;
+            try
+            {
+                return JsonUtility.FromJson<SequenceEnvelope>(
+                    "{\"events\":" + eventsJson + "}");
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string Schedule(SequenceEvent[] events)
+        {
+            var id = "seq_" + Guid.NewGuid().ToString("N");
+            Sequences.Add(new RuntimeSequence
+            {
+                Id = id,
+                StartedAt = EditorApplication.timeSinceStartup,
+                Events = events
+            });
+            TrimHistory();
+            return id;
+        }
+
+        private static void Update()
+        {
+            if (!EditorApplication.isPlaying) return;
+            var now = EditorApplication.timeSinceStartup;
+            foreach (var sequence in Sequences.Where(item => !item.Finished).ToArray())
+            {
+                while (!sequence.Finished
+                    && now - sequence.StartedAt >= sequence.Events[sequence.NextIndex].at_seconds)
+                {
+                    var item = sequence.Events[sequence.NextIndex++];
+                    if (!TryResolveControl(item.control_path, out var control, out var code)
+                        || !TryQueue(control, item.value_json, out code))
+                    {
+                        sequence.Error = code;
+                        break;
+                    }
+                }
+            }
+        }
+
+        private static bool TryQueue(InputControl control, string json, out string error)
+        {
+            error = null;
+            if (!TryParseValue(control, json, out var value))
+            {
+                error = "input_value_unsupported";
+                return false;
+            }
+            try
+            {
+                if (control is InputControl<float> floatControl)
+                    floatControl.QueueValueChange((float)value);
+                else if (control is InputControl<Vector2> vector2Control)
+                    vector2Control.QueueValueChange((Vector2)value);
+                else if (control is InputControl<Vector3> vector3Control)
+                    vector3Control.QueueValueChange((Vector3)value);
+                else if (control is InputControl<Quaternion> quaternionControl)
+                    quaternionControl.QueueValueChange((Quaternion)value);
+                else if (control is InputControl<int> integerControl)
+                    integerControl.QueueValueChange((int)value);
+                else
+                {
+                    error = "input_control_type_unsupported";
+                    return false;
+                }
+                return true;
+            }
+            catch
+            {
+                error = "input_event_queue_failed";
+                return false;
+            }
+        }
+
+        private static bool CanParse(InputControl control, string json)
+        {
+            return TryParseValue(control, json, out _);
+        }
+
+        private static bool TryParseValue(InputControl control, string json, out object value)
+        {
+            value = null;
+            var scalar = (json ?? "").Trim().Trim('"');
+            if (control is InputControl<float>)
+            {
+                if (string.Equals(scalar, "true", StringComparison.OrdinalIgnoreCase)) scalar = "1";
+                if (string.Equals(scalar, "false", StringComparison.OrdinalIgnoreCase)) scalar = "0";
+                if (!float.TryParse(scalar, NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var number)) return false;
+                value = number;
+                return true;
+            }
+            var values = ParseNumbers(json);
+            if (control is InputControl<Vector2> && values.Length >= 2)
+                value = new Vector2(values[0], values[1]);
+            else if (control is InputControl<Vector3> && values.Length >= 3)
+                value = new Vector3(values[0], values[1], values[2]);
+            else if (control is InputControl<Quaternion> && values.Length >= 4)
+                value = new Quaternion(values[0], values[1], values[2], values[3]);
+            else if (control is InputControl<int>
+                && int.TryParse(scalar, NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var integer)) value = integer;
+            return value != null;
+        }
+
+        private static float[] ParseNumbers(string json)
+        {
+            return (json ?? "").Trim().Trim('[', ']').Split(',')
+                .Select(part => float.TryParse(part.Trim(), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var value) ? value : float.NaN)
+                .Where(value => !float.IsNaN(value)).ToArray();
+        }
+
+        private static string ZeroJson(InputControl control)
+        {
+            if (control is InputControl<Vector2>) return "[0,0]";
+            if (control is InputControl<Vector3>) return "[0,0,0]";
+            if (control is InputControl<Quaternion>) return "[0,0,0,0]";
+            return "0";
+        }
+
+        private static bool EnsurePlayMode(out string error)
+        {
+            error = EditorApplication.isPlaying ? null : InputSystemJson.Error(
+                "play_mode_required", "Enter Play Mode before sending or replaying input.");
+            return error == null;
+        }
+
+        private static void OnPlayModeChanged(PlayModeStateChange state)
+        {
+            if (state != PlayModeStateChange.ExitingPlayMode) return;
+            Cleanup();
+        }
+
+        private static void Cleanup()
+        {
+            foreach (var sequence in Sequences) sequence.Cancelled = true;
+            foreach (var device in CreatedDevices.ToArray())
+                RemoveCreatedDevice(device);
+            CreatedDevices.Clear();
+        }
+
+        private static void RemoveCreatedDevice(InputDevice device)
+        {
+            if (device?.added == true) InputSystem.RemoveDevice(device);
+            CreatedDevices.Remove(device);
+        }
+
+        private static void TrimHistory()
+        {
+            while (Sequences.Count > 100)
+            {
+                var index = Sequences.FindIndex(item => item.Finished);
+                if (index < 0) break;
+                Sequences.RemoveAt(index);
+            }
+        }
+    }
+}
+#endif

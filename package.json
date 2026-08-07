@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "name": "seokh1213-unity-open-mcp-monorepo",
+  "version": "0.0.0",
+  "description": "Private Unity Open MCP fork. The publishable npm package lives in mcp-server/package.json; this root package is only a repository marker."
+}
