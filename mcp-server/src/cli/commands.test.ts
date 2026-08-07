@@ -221,7 +221,7 @@ test("runStatusCommand: surfaces authTokenDiscovered=true when token present", a
   );
 });
 
-test("runDoctorCommand: aligned private packages + offline bridge exits 1", async () => {
+test("runDoctorCommand: aligned custom packages + offline bridge exits 1", async () => {
   const root = await mkdtemp(join(tmpdir(), "mcp-cli-doctor-"));
   try {
     const packages = join(root, "Packages");

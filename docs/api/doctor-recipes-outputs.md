@@ -14,7 +14,7 @@ Run from MCP:
 Or from a terminal:
 
 ```bash
-npx -y @seokh1213/unity-open-mcp@0.8.0 doctor \
+npx -y @seokh1213/unity-open-mcp@0.9.0 doctor \
   --project /absolute/path/to/MyGame
 ```
 

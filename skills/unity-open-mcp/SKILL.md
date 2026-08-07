@@ -18,14 +18,14 @@ Practical skill for AI agents driving a Unity project through the `unity-open-mc
 - `unity_open_mcp_ping` should report `connected: true` for live bridge flows.
 - Offline reads (`list_assets`, `search_assets`, `find_references`, `read_asset`) and `read_compile_errors` work without a live bridge.
 
-## Private fork version maintenance
+## Custom fork version maintenance
 
-This installation uses the private trio
+This installation uses the custom trio
 `@seokh1213/unity-open-mcp`,
 `com.seokh1213.unity-open-mcp-bridge`, and
-`com.seokh1213.unity-open-mcp-verify`. Keep the public repository as
-`upstream`; add the future private repository as `origin`. After merging
-`upstream/master` into `custom/main`, preserve the private package ids, update
+`com.seokh1213.unity-open-mcp-verify`. Keep the source repository configured as
+`upstream` and `git@github.com:seokh1213/unity-my-mcp.git` as `origin`. After merging
+`upstream/master` into `main`, preserve the custom package ids, update
 the single source `version.json`, run `node scripts/sync-version.mjs`, regenerate
 token estimates, and test the server plus bridge. Never update only the bridge:
 server, bridge, and verify must resolve from one checkout/release. Finish with
@@ -47,7 +47,7 @@ report the same version and `Compat: ok`.
 
 1. `unity_open_mcp_doctor` — diagnose project/package/version/install state, even when the bridge is offline.
 2. `unity_open_mcp_capabilities` — discover surface (call first on a fresh project).
-3. `unity_open_mcp_manage_tools(action="list_groups")` — see which tool groups exist and their compiled-state availability. Sessions start with five default groups enabled: `core`, `gate-and-verify`, `asset-intelligence`, `typed-editor`, and `diagnostics`. Activate the group you need before calling other tools (e.g. `activate` `navigation` before `navigation_surface_add`). State is per-session and ephemeral.
+3. `unity_open_mcp_manage_tools(action="list_groups")` — see which tool groups exist and their compiled-state availability. Sessions start with two default groups enabled: `core` and `gate-and-verify`. Prefer `action="activate_for"` with an intent when you need another group. State is per-session and ephemeral.
 4. `unity_open_mcp_ping` — bridge health.
 5. `unity_open_mcp_find_members` — before reflection-heavy calls.
 6. Mutate with `gate: "enforce"` + scoped `paths_hint`.
@@ -63,7 +63,7 @@ Sessions start with two main groups visible in `ListTools`: `core` and `gate-and
 - `suggest` (read-only) / `activate_for` — **the intent path.** Pass `intent` (free text, e.g. `"bake a NavMesh"`, `"verify prefab references"`) and/or `tags` (`["navigation", "audio", …]`; canonical tag names, catalog keywords, or group ids all work). `suggest` returns the recommendation with reasons and per-group compiled-state availability without changing state; `activate_for` activates the recommended set in one call (idempotent, emits `list_changed` on change). Mutating / verify-ish intents additionally surface `gate-intelligence`. Unknown intent returns an empty recommendation with a hint to `list_groups` — no invented groups. Prefer these over hand-picking ids whenever you can state the task in words.
 - `reset` — restore the two default-on groups (`core` + `gate-and-verify`), clearing manual and auto activations beyond that baseline.
 
-Common groups: `gate-and-verify`, `asset-intelligence`, `typed-editor`, `diagnostics`, `gate-intelligence`, `build-settings`, `navigation`, `input-system`, `probuilder`, `particle-system`, `animation`, `splines`, `lighting`, `audio`, `ui`, `constraints`, `terrain`, `cinemachine`, `timeline`, `tilemap`, `shadergraph`, `vfx`, `memoryprofiler`, `agent-senses`, `unity-hub-control`. Compiled-state availability (`available: true/false/null`) reflects whether the Unity domain package compiled in (built-in modules like Lighting, Audio, UI, Constraints & LOD, and Terrain are always compiled — `available: true`; Cinemachine is reflection-gated — the assembly always compiles and per-call detection surfaces the install/upgrade error); the authoritative source is `unity_open_mcp_capabilities` → `toolGroups[].available`. **Auto-activation:** the `shadergraph`, `vfx`, and `memoryprofiler` groups activate automatically for the session when their Unity package (`com.unity.shadergraph`, `com.unity.visualeffectgraph`, `com.unity.memoryprofiler`) is installed (no manual `manage_tools` call) — `list_groups` reports them with `activationSource: "auto"`; all other groups stay manual-activation only. The server reconciles compiled package-backed groups before the first `ListTools` response so clients that snapshot only that first response still see the installed Shader Graph / VFX surface. State resets to the five default-on groups on MCP-server restart; if Unity was offline during the first list, package-detected groups may reappear after the next `capabilities` or `list_groups` call on clients that support `tools/list_changed`.
+Common groups: `gate-and-verify`, `asset-intelligence`, `typed-editor`, `diagnostics`, `gate-intelligence`, `build-settings`, `navigation`, `input-system`, `probuilder`, `particle-system`, `animation`, `splines`, `lighting`, `audio`, `ui`, `constraints`, `terrain`, `cinemachine`, `timeline`, `tilemap`, `shadergraph`, `vfx`, `memoryprofiler`, `agent-senses`, `unity-hub-control`. Compiled-state availability (`available: true/false/null`) reflects whether the Unity domain package compiled in (built-in modules like Lighting, Audio, UI, Constraints & LOD, and Terrain are always compiled — `available: true`; Cinemachine is reflection-gated — the assembly always compiles and per-call detection surfaces the install/upgrade error); the authoritative source is `unity_open_mcp_capabilities` → `toolGroups[].available`. **Auto-activation:** the `shadergraph`, `vfx`, and `memoryprofiler` groups activate automatically for the session when their Unity package (`com.unity.shadergraph`, `com.unity.visualeffectgraph`, `com.unity.memoryprofiler`) is installed (no manual `manage_tools` call) — `list_groups` reports them with `activationSource: "auto"`; all other groups stay manual-activation only. The server reconciles compiled package-backed groups before the first `ListTools` response so clients that snapshot only that first response still see the installed Shader Graph / VFX surface. State resets to the two default-on groups on MCP-server restart; if Unity was offline during the first list, package-detected groups may reappear after the next `capabilities` or `list_groups` call on clients that support `tools/list_changed`.
 
 `unity-hub-control` covers Unity Hub operations that need **no running Unity or bridge**: `hub_list_editors` (installed editors + build-target platforms), `hub_available_releases` (download feed, with changesets), `hub_install_editor` / `hub_install_modules` (fire the `unityhub://` deep link — install runs inside the Hub), and `hub_get/set_install_path`. Activate it when a task needs to install a Unity version or inspect what editors are available. Mutating members are system-level ops (paths_hint N/A, gate-free); there is no in-call completion detection for installs — poll `hub_list_editors` afterwards.
 

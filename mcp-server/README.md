@@ -65,11 +65,11 @@ for the `Packages/manifest.json` entries.
 The same binary is a thin CLI for scripting and CI:
 
 ```bash
-npx -y @seokh1213/unity-open-mcp@0.8.0 doctor --project /path/to/MyGame
-npx -y @seokh1213/unity-open-mcp@0.8.0 wait-for-ready --project /path/to/MyGame
-npx -y @seokh1213/unity-open-mcp@0.8.0 ping --project /path/to/MyGame --json
-npx -y @seokh1213/unity-open-mcp@0.8.0 status --project /path/to/MyGame --json
-npx -y @seokh1213/unity-open-mcp@0.8.0 run-tool unity_open_mcp_capabilities \
+npx -y @seokh1213/unity-open-mcp@0.9.0 doctor --project /path/to/MyGame
+npx -y @seokh1213/unity-open-mcp@0.9.0 wait-for-ready --project /path/to/MyGame
+npx -y @seokh1213/unity-open-mcp@0.9.0 ping --project /path/to/MyGame --json
+npx -y @seokh1213/unity-open-mcp@0.9.0 status --project /path/to/MyGame --json
+npx -y @seokh1213/unity-open-mcp@0.9.0 run-tool unity_open_mcp_capabilities \
   --project /path/to/MyGame --json --arg include_planned=false
 ```
 

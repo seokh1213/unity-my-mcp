@@ -81,7 +81,7 @@ export async function buildDoctorReport(options: DoctorOptions) {
   const officialInstalled = OFFICIAL_PACKAGES.filter(
     (id) => manifest?.dependencies?.[id] !== undefined);
   checks.push(officialInstalled.length === 0
-    ? pass("fork_identity", "No official package IDs conflict with the private fork.")
+    ? pass("fork_identity", "No official package IDs conflict with the custom packages.")
     : fail(
       "fork_identity",
       `Official package IDs are also installed: ${officialInstalled.join(", ")}.`,
@@ -159,7 +159,7 @@ function checkRequiredPackage(info: PackageInfo, checkId: string): DoctorCheck {
     return fail(
       checkId,
       `${info.id} is not declared in Packages/manifest.json.`,
-      `Add ${info.id} from the same private-fork checkout and version as the server.`,
+      `Add ${info.id} from the same custom checkout and version as the server.`,
     );
   }
   if (!info.resolvedVersion) {
@@ -177,7 +177,7 @@ function checkPackageAlignment(bridge: PackageInfo, verify: PackageInfo): Doctor
     return warn(
       "package_alignment",
       "Bridge/verify version alignment could not be proven.",
-      "Resolve both private packages and rerun doctor.",
+      "Resolve both custom packages and rerun doctor.",
     );
   }
   return bridge.resolvedVersion === verify.resolvedVersion
@@ -186,7 +186,7 @@ function checkPackageAlignment(bridge: PackageInfo, verify: PackageInfo): Doctor
     : fail(
       "package_alignment",
       `Bridge ${bridge.resolvedVersion} and verify ${verify.resolvedVersion} do not match.`,
-      "Point both packages at the same private-fork release or local checkout.",
+      "Point both packages at the same custom release or local checkout.",
     );
 }
 
@@ -205,7 +205,7 @@ function checkServerAlignment(bridge: PackageInfo): DoctorCheck {
   }
   return compat.message
     ? warn("server_alignment", compat.message,
-      "Align the server and private Unity packages to the exact same patch version.")
+      "Align the server and custom Unity packages to the exact same patch version.")
     : pass("server_alignment", `Server and package versions match at ${SHARED_VERSION}.`);
 }
 
