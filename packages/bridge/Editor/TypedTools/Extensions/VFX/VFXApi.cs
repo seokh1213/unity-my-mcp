@@ -190,31 +190,17 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             propertiesJson = "[]";
             parseWarning = null;
 
-            // Exposed properties: VisualEffectAsset exposes a
-            // VisualEffectAssetInfo via the package, but the public surface
-            // varies. Best-effort via reflection; fall back to a text scan.
-            try
-            {
-                var asset = AssetDatabase.LoadAssetAtPath<VisualEffectAsset>(assetPath);
-                if (asset != null)
-                {
-                    var info = ReadAssetInfo(asset);
-                    if (info.HasValue)
-                    {
-                        propertyCount = info.Value.PropertyCount;
-                        propertiesJson = info.Value.PropertiesJson;
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                parseWarning = $"Could not read VFX asset info: {e.Message}";
-            }
-
-            // Context / block counts: the serialized graph stores these as
-            // JSON-ish entries. A lightweight count of the block/context
-            // markers gives an approximate structural read that is stable
-            // across versions without binding to the internal model.
+            // Exposed properties + context / block counts. The serialized graph
+            // stores structural markers, so a lightweight text scan gives an
+            // approximate read even when the editor model is unreachable; when
+            // it IS reachable the editor model supersedes it with exact counts.
+            //
+            // Exposed properties come from the editor model's VFXParameter
+            // nodes (exposed / exposedName). The runtime VisualEffectAsset
+            // carries no reflectable property catalogue — the previous
+            // `info`/`m_AssetInfo` probe never resolved on any shipped version,
+            // so every graph reported `propertyCount: 0, properties: []` no
+            // matter how many parameters it exposed.
             try
             {
                 ScanGraphStructure(assetPath, out contextCount, out blockCount);
@@ -226,6 +212,8 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                         VFXGraphAccess.ContextType.IsInstanceOfType(model));
                     blockCount = models.Count(model =>
                         VFXGraphAccess.BlockType.IsInstanceOfType(model));
+                    propertiesJson = VFXGraphAccess.BuildExposedPropertiesJson(
+                        graph, out propertyCount);
                 }
             }
             catch (Exception e)
@@ -233,90 +221,6 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 if (parseWarning == null)
                     parseWarning = $"Block/context scan failed: {e.Message}";
             }
-        }
-
-        private struct AssetInfoRead
-        {
-            public int PropertyCount;
-            public string PropertiesJson;
-        }
-
-        // Read exposed properties off a VisualEffectAsset via reflection. The
-        // package exposes `VisualEffectAsset.info` (a VisualEffectAssetInfo)
-        // with a `GetRegisteredProperties` / `m_Properties` surface, but the
-        // exact shape varies; reflect defensively.
-        private static AssetInfoRead? ReadAssetInfo(VisualEffectAsset asset)
-        {
-            var type = asset.GetType();
-            // Common surfaces across versions: a `info` property, or a method.
-            object info = null;
-            var infoProp = type.GetProperty("info",
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (infoProp != null) info = infoProp.GetValue(asset);
-            if (info == null)
-            {
-                var infoField = type.GetField("m_AssetInfo",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (infoField != null) info = infoField.GetValue(asset);
-            }
-            if (info == null) return null;
-
-            var infoType = info.GetType();
-            var names = new List<string>();
-
-            // Try a GetRegisteredProperties / GetProperties method returning
-            // a collection of named entries.
-            foreach (var methodName in new[] { "GetRegisteredProperties", "GetProperties" })
-            {
-                var m = infoType.GetMethod(methodName,
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (m == null) continue;
-                try
-                {
-                    var result = m.Invoke(info, null) as IEnumerable;
-                    if (result != null)
-                    {
-                        foreach (var item in result)
-                        {
-                            var n = item?.GetType().GetProperty("name",
-                                BindingFlags.Public | BindingFlags.Instance)?.GetValue(item) as string;
-                            names.Add(n ?? item?.ToString() ?? "");
-                        }
-                        break;
-                    }
-                }
-                catch
-                {
-                    // Try the next method shape.
-                }
-            }
-
-            // Fall back to a field scan if no method surfaced names.
-            if (names.Count == 0)
-            {
-                var propField = infoType.GetField("m_Properties",
-                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (propField != null)
-                {
-                    var list = propField.GetValue(info) as IEnumerable;
-                    if (list != null)
-                    {
-                        foreach (var item in list)
-                        {
-                            var n = item?.GetType().GetField("m_Name",
-                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                                ?.GetValue(item) as string;
-                            names.Add(n ?? "");
-                        }
-                    }
-                }
-            }
-
-            return new AssetInfoRead
-            {
-                PropertyCount = names.Count,
-                PropertiesJson = BuildNamesJson(names),
-            };
         }
 
         // Lightweight scan of the serialized .vfx for block/context markers.
@@ -354,19 +258,6 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 idx += needle.Length;
             }
             return count;
-        }
-
-        private static string BuildNamesJson(List<string> names)
-        {
-            var sb = new StringBuilder(128);
-            sb.Append('[');
-            for (int i = 0; i < names.Count; i++)
-            {
-                if (i > 0) sb.Append(',');
-                sb.Append(VFXJson.Esc(names[i]));
-            }
-            sb.Append(']');
-            return sb.ToString();
         }
 
         // =====================================================================

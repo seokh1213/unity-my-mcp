@@ -540,7 +540,7 @@ test("vfx group is registered, gated, and auto-activating", () => {
   assert.equal(vfx!.autoActivate, true);
 });
 
-test("vfx roster has all 14 vfx tools", () => {
+test("vfx roster has all 15 vfx tools", () => {
   const map = groupToTools();
   assert.deepEqual(map.vfx, [
     "unity_open_mcp_vfx_block_add",
@@ -553,6 +553,7 @@ test("vfx roster has all 14 vfx tools", () => {
     "unity_open_mcp_vfx_context_connect",
     "unity_open_mcp_vfx_context_disconnect",
     "unity_open_mcp_vfx_context_remove",
+    "unity_open_mcp_vfx_context_set_property",
     "unity_open_mcp_vfx_create",
     "unity_open_mcp_vfx_list",
     "unity_open_mcp_vfx_open",
@@ -565,6 +566,7 @@ test("groupFor assigns vfx tools to vfx", () => {
   assert.equal(groupFor("unity_open_mcp_vfx_open"), "vfx");
   assert.equal(groupFor("unity_open_mcp_vfx_block_edit"), "vfx");
   assert.equal(groupFor("unity_open_mcp_vfx_context_connect"), "vfx");
+  assert.equal(groupFor("unity_open_mcp_vfx_context_set_property"), "vfx");
   assert.equal(groupFor("unity_open_mcp_vfx_block_set_input"), "vfx");
 });
 

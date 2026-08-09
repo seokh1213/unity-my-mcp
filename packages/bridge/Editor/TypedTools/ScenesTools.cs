@@ -504,10 +504,14 @@ namespace UnityOpenMcpBridge.TypedTools
             sb.Append(",\"path\":\"").Append(TypedTargets.Esc(TypedTargets.HierarchyPath(target))).Append("\"");
             sb.Append(",\"pivot\":");
             AppendVector(sb, sceneView.pivot);
+            // Derived, not read off sceneView.camera.transform — that transform
+            // is only refreshed on the next repaint, so reading it here would
+            // report the pre-focus pose (see BuildSceneViewCameraEnvelope).
             sb.Append(",\"cameraPosition\":");
-            AppendVector(sb, sceneView.camera.transform.position);
+            AppendVector(sb, sceneView.pivot
+                - (sceneView.rotation * Vector3.forward * sceneView.cameraDistance));
             sb.Append(",\"cameraRotationEuler\":");
-            AppendVector(sb, sceneView.camera.transform.rotation.eulerAngles);
+            AppendVector(sb, sceneView.rotation.eulerAngles);
             sb.Append(",\"size\":").Append(sceneView.size.ToString("R", CultureInfo.InvariantCulture));
             if (axis.HasValue)
             {
@@ -566,14 +570,19 @@ namespace UnityOpenMcpBridge.TypedTools
             if (!string.IsNullOrEmpty(rawOrtho))
                 sceneView.orthographic = JsonBody.GetBool(body, "orthographic", sceneView.orthographic);
 
-            // SceneView.LookAtDirect is pivot-centric; derive pivot from desired
-            // camera position + forward vector + distance(size).
-            var pivot = position + (rotation * Vector3.forward * size);
-
             try
             {
                 sceneView.Show();
                 sceneView.Focus();
+
+                // SceneView.LookAtDirect is pivot-centric; derive the pivot from
+                // the desired camera position + forward vector + the camera's
+                // distance from the pivot. That distance is NOT `size` — it is
+                // SceneView.cameraDistance, which size (and the projection mode)
+                // only feeds into. Commit size/projection first so cameraDistance
+                // reflects the requested zoom, then place the pivot.
+                sceneView.LookAtDirect(position, rotation, size);
+                var pivot = position + (rotation * Vector3.forward * sceneView.cameraDistance);
                 sceneView.LookAtDirect(pivot, rotation, size);
                 sceneView.Repaint();
             }
@@ -755,14 +764,25 @@ namespace UnityOpenMcpBridge.TypedTools
 
         private static string BuildSceneViewCameraEnvelope(SceneView sceneView, bool moved)
         {
+            // Report the pose from the SceneView's own pivot/rotation/distance,
+            // NOT from sceneView.camera.transform. The scene camera transform is
+            // only re-derived when the view repaints, so reading it straight
+            // after LookAtDirect returns the PREVIOUS frame's pose — which is
+            // what made set_camera look like it had dropped the rotation and
+            // treated the requested position as the pivot. This derivation is
+            // the same one SceneView applies when it sets its camera up, so the
+            // read path agrees with the write path in both directions.
+            var rotation = sceneView.rotation;
+            var position = sceneView.pivot - (rotation * Vector3.forward * sceneView.cameraDistance);
+
             var sb = new StringBuilder(256);
             sb.Append("{\"status\":\"ok\"");
             sb.Append(",\"windowMoved\":").Append(moved ? "true" : "false");
             sb.Append(",\"camera\":{");
             sb.Append("\"position\":");
-            AppendVector(sb, sceneView.camera.transform.position);
+            AppendVector(sb, position);
             sb.Append(",\"rotationEuler\":");
-            AppendVector(sb, sceneView.camera.transform.rotation.eulerAngles);
+            AppendVector(sb, rotation.eulerAngles);
             sb.Append(",\"pivot\":");
             AppendVector(sb, sceneView.pivot);
             sb.Append(",\"orthographic\":").Append(sceneView.orthographic ? "true" : "false");

@@ -272,8 +272,9 @@ export const TOOL_GROUPS: ToolGroup[] = [
     id: "vfx",
     description:
       "VFX Graph tools — list/create/open/save/close .vfx assets, inspect the " +
-      "context/block/flow model, edit contexts and flow topology, and add, " +
-      "remove, patch, or set inputs on blocks. Compile-gated on " +
+      "context/block/flow model, edit contexts, their settings, and flow " +
+      "topology, and add, remove, patch, or set inputs on blocks. " +
+      "Compile-gated on " +
       "com.unity.visualeffectgraph (UNITY_OPEN_MCP_EXT_VFX). list / open are " +
       "read-only (Gate = Off); every graph mutation runs the gate path with " +
       "EditorSettle. The internal graph model is loaded through " +
@@ -875,6 +876,7 @@ assign(
     "context_remove",
     "context_connect",
     "context_disconnect",
+    "context_set_property",
     "block_add",
     "block_remove",
     "block_set_property",

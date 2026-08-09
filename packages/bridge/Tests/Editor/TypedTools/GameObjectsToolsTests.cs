@@ -172,6 +172,47 @@ namespace UnityOpenMcpBridge.Tests
             }
         }
 
+        // The schema promises "class or full name", and every result prints each
+        // component's `fullName` — so an agent naturally feeds that back in. All
+        // four spellings must select the same object; a silent zero-match here
+        // is a false negative that can send an agent to a wrong conclusion.
+        [Test]
+        public void Find_ListMode_ComponentFilterAcceptsClassAndFullName()
+        {
+            var go = new GameObject("__MCPTest_GO_ComponentFilter");
+            try
+            {
+                go.AddComponent<MeshFilter>();
+                foreach (var spelling in new[]
+                {
+                    "MeshFilter",
+                    "UnityEngine.MeshFilter",
+                    "meshfilter",
+                    "unityengine.meshfilter",
+                })
+                {
+                    var result = GameObjectsTools.Find(
+                        "{\"name_contains\":\"__MCPTest_GO_ComponentFilter\"," +
+                        "\"component\":\"" + spelling + "\"}");
+                    Assert.IsTrue(result.Success, result.ErrorMessage);
+                    StringAssert.Contains("\"count\":1", result.Output,
+                        $"component filter '{spelling}' matched nothing");
+                    StringAssert.Contains("__MCPTest_GO_ComponentFilter", result.Output);
+                }
+
+                // A component the object does not carry still filters it out.
+                var miss = GameObjectsTools.Find(
+                    "{\"name_contains\":\"__MCPTest_GO_ComponentFilter\"," +
+                    "\"component\":\"UnityEngine.Light\"}");
+                Assert.IsTrue(miss.Success, miss.ErrorMessage);
+                StringAssert.Contains("\"count\":0", miss.Output);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
         [Test]
         public void Find_ListMode_WithNameContainsFilter()
         {

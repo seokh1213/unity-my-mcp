@@ -2906,7 +2906,7 @@
         },
         "component": {
           "type": "string",
-          "description": "List mode: filter by component type name (class or full name). The GameObject must have a component whose type name matches."
+          "description": "List mode: filter by component type name. Accepts the class name ('VisualEffect') or the full name ('UnityEngine.VFX.VisualEffect') — including the `fullName` this tool prints in each result's component list — matched case-insensitively. Subclasses of a resolved type match too."
         },
         "root_only": {
           "type": "boolean",
@@ -3796,7 +3796,7 @@
     }
   },
   "unity_open_mcp_sceneview_set_camera": {
-    "description": "Set the SceneView camera pose (position required; optional rotation / orthographic / size). Mutating editor UI state (window/camera movement): runs the gate path and requires `paths_hint` scoped to the active scene path. Returns `windowMoved: true` and the resulting camera pose.",
+    "description": "Set the SceneView camera pose (position required; optional rotation / orthographic / size). `position` is the camera eye position, not the pivot — the pivot is derived from position + rotation + camera distance, so a supplied `rotation` is applied and reflected in the response. Mutating editor UI state (window/camera movement): runs the gate path and requires `paths_hint` scoped to the active scene path. Returns `windowMoved: true` and the resulting camera pose.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -11058,6 +11058,53 @@
         "destination_slot": {
           "type": "integer",
           "default": 0
+        },
+        "paths_hint": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Mutation scope containing the .vfx asset path."
+        },
+        "gate": {
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ],
+          "default": "enforce"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "unity_open_mcp_vfx_context_set_property": {
+    "description": "Patch one context-level VFX setting (e.g. a Spawn context's loopDuration / loopCount / delayBeforeLoop / delayAfterLoop) on an exact context id.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "asset_path",
+        "context_id",
+        "property",
+        "value_json",
+        "paths_hint"
+      ],
+      "properties": {
+        "asset_path": {
+          "type": "string",
+          "description": "Visual Effect Graph asset path ending in .vfx."
+        },
+        "context_id": {
+          "type": "string",
+          "description": "Context id returned by context_add or vfx_open.graphModel."
+        },
+        "property": {
+          "type": "string",
+          "description": "Serialized [VFXSetting] name, e.g. 'loopDuration' or 'loopCount'."
+        },
+        "value_json": {
+          "type": "string",
+          "description": "JSON scalar. Enum settings accept the member name ('Constant') or its ordinal (1); read current values from vfx_open's graphModel.contexts[].settings."
         },
         "paths_hint": {
           "type": "array",

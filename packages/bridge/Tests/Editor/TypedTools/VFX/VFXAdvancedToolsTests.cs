@@ -41,6 +41,9 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
                 "\"asset_path\":\"Assets/Test.vfx\",\"context_id\":\"1\"");
             AssertPaths("unity_open_mcp_vfx_context_connect", TestEdgeArgs("1", "2"));
             AssertPaths("unity_open_mcp_vfx_context_disconnect", TestEdgeArgs("1", "2"));
+            AssertPaths("unity_open_mcp_vfx_context_set_property",
+                "\"asset_path\":\"Assets/Test.vfx\",\"context_id\":\"1\"," +
+                "\"property\":\"loopDuration\",\"value_json\":\"\\\"Constant\\\"\"");
             AssertPaths("unity_open_mcp_vfx_block_add",
                 "\"asset_path\":\"Assets/Test.vfx\",\"context_id\":\"1\"," +
                 "\"block_type\":\"Gravity\"");
@@ -91,9 +94,31 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
                 ",\"block_selector\":\"Gravity\",\"property\":\"m_UICollapsed\"," +
                 "\"value_json\":\"true\""));
 
+            // Context-level settings (VFXBasicSpawner.loopDuration / loopCount
+            // are LoopMode enums). Accept the member name AND the ordinal, and
+            // refuse an unknown setting name with a structured error rather than
+            // the generic block-only "not found".
+            StringAssert.Contains("vfx_setting_not_found", Call(
+                "unity_open_mcp_vfx_context_set_property",
+                "\"asset_path\":" + Json(graphPath) +
+                ",\"context_id\":" + Json(spawn) +
+                ",\"property\":\"not_a_vfx_setting\",\"value_json\":\"1\""));
+            AssertOk(Call("unity_open_mcp_vfx_context_set_property",
+                "\"asset_path\":" + Json(graphPath) +
+                ",\"context_id\":" + Json(spawn) +
+                ",\"property\":\"loopDuration\",\"value_json\":" + Json("Constant")));
+            AssertOk(Call("unity_open_mcp_vfx_context_set_property",
+                "\"asset_path\":" + Json(graphPath) +
+                ",\"context_id\":" + Json(spawn) +
+                ",\"property\":\"loopCount\",\"value_json\":\"1\""));
+
             var summary = AssertOk(Dispatch("unity_open_mcp_vfx_open",
                 "\"asset_path\":" + Json(graphPath)));
             StringAssert.Contains("\"graphModel\"", summary);
+            // The settings map is the read path that pairs with the write above.
+            StringAssert.Contains("\"settings\":{", summary);
+            StringAssert.Contains("\"loopDuration\":\"Constant\"", summary);
+            StringAssert.Contains("\"loopCount\":\"Constant\"", summary);
             StringAssert.Contains(spawn, summary);
             StringAssert.Contains(initialize, summary);
             StringAssert.Contains(update, summary);

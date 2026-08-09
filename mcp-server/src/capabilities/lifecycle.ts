@@ -360,6 +360,7 @@ export const TOOL_LIFECYCLE: Record<string, ToolLifecycle> = {
   "unity_open_mcp_vfx_context_remove": { class: "scene-dirty" },
   "unity_open_mcp_vfx_context_connect": { class: "scene-dirty" },
   "unity_open_mcp_vfx_context_disconnect": { class: "scene-dirty" },
+  "unity_open_mcp_vfx_context_set_property": { class: "scene-dirty" },
   "unity_open_mcp_vfx_block_add": { class: "scene-dirty" },
   "unity_open_mcp_vfx_block_remove": { class: "scene-dirty" },
   "unity_open_mcp_vfx_block_set_property": { class: "scene-dirty" },

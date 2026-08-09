@@ -92,6 +92,28 @@ export const vfxAdvancedTools: Tool[] = [
     { asset_path: assetPath, context_id: contextId },
   ),
   mutation(
+    "context_set_property",
+    "Patch one context-level VFX setting (e.g. a Spawn context's loopDuration / " +
+      "loopCount / delayBeforeLoop / delayAfterLoop) on an exact context id.",
+    ["asset_path", "context_id", "property", "value_json"],
+    {
+      asset_path: assetPath,
+      context_id: contextId,
+      property: {
+        type: "string",
+        description:
+          "Serialized [VFXSetting] name, e.g. 'loopDuration' or 'loopCount'.",
+      },
+      value_json: {
+        type: "string",
+        description:
+          "JSON scalar. Enum settings accept the member name ('Constant') or " +
+          "its ordinal (1); read current values from vfx_open's " +
+          "graphModel.contexts[].settings.",
+      },
+    },
+  ),
+  mutation(
     "context_connect",
     "Connect one VFX context flow output to another context flow input.",
     ["asset_path", "source_context_id", "destination_context_id"],

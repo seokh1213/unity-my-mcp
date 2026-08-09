@@ -7,7 +7,10 @@ import { GATE_PROP, PATHS_HINT_TYPE, makeTool } from "./schema-fragments.js";
 export const sceneviewSetCamera = makeTool(
   "unity_open_mcp_sceneview_set_camera",
   "Set the SceneView camera pose (position required; optional rotation / " +
-    "orthographic / size). Mutating editor UI state (window/camera movement): " +
+    "orthographic / size). `position` is the camera eye position, not the " +
+    "pivot — the pivot is derived from position + rotation + camera distance, " +
+    "so a supplied `rotation` is applied and reflected in the response. " +
+    "Mutating editor UI state (window/camera movement): " +
     "runs the gate path and requires `paths_hint` scoped to the active scene " +
     "path. Returns `windowMoved: true` and the resulting camera pose.",
   {

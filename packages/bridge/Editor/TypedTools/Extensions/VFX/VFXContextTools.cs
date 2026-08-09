@@ -53,6 +53,42 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 + VFXJson.Esc(context_id) + "}");
         }
 
+        [BridgeTool("unity_open_mcp_vfx_context_set_property",
+            Title = "VFX Graph: Set Context Property",
+            IsMutating = true, Gate = GateMode.Enforce,
+            IdempotentHint = true,
+            Lifecycle = LifecyclePolicy.EditorSettle, Group = "vfx")]
+        [System.ComponentModel.Description(
+            "Patch one context-level VFX setting by context_id (the id vfx_open " +
+            "returns in graphModel.contexts[].id). property is the serialized " +
+            "setting name — e.g. VFXBasicSpawner's loopDuration / loopCount " +
+            "(LoopMode: Infinite, Constant, Random) or delayBeforeLoop / " +
+            "delayAfterLoop (DelayMode: None, Constant, Random). value_json is a " +
+            "JSON scalar; enum settings accept the member name or its ordinal. " +
+            "Read current values from vfx_open's graphModel.contexts[].settings. " +
+            "Use vfx_block_set_property for block fields.")]
+        public static string ContextSetProperty(
+            string asset_path = null,
+            string context_id = null,
+            string property = null,
+            string value_json = null,
+            string[] paths_hint = null)
+        {
+            var validation = VFXToolValidation.Mutation(asset_path, paths_hint)
+                ?? VFXToolValidation.Required(context_id, "context_id")
+                ?? VFXToolValidation.Required(property, "property")
+                ?? VFXToolValidation.Required(value_json, "value_json");
+            if (validation != null) return validation;
+            if (!VFXContextApi.TrySetProperty(
+                asset_path, context_id, property, value_json,
+                out var error, out var valueType))
+                return Failure(error, $"Could not patch context '{context_id}'.");
+            return VFXJson.Ok("\"vfxContextProperty\":{\"applied\":true,\"contextId\":"
+                + VFXJson.Esc(context_id) + ",\"property\":"
+                + VFXJson.Esc(property) + ",\"valueType\":"
+                + VFXJson.Esc(valueType ?? "") + "}");
+        }
+
         [BridgeTool("unity_open_mcp_vfx_context_connect",
             Title = "VFX Graph: Connect Contexts",
             IsMutating = true, Gate = GateMode.Enforce,

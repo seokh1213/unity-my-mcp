@@ -923,6 +923,7 @@ function buildSuite() {
     "unity_open_mcp_vfx_create", "unity_open_mcp_vfx_save", "unity_open_mcp_vfx_close",
     "unity_open_mcp_vfx_context_add", "unity_open_mcp_vfx_context_remove",
     "unity_open_mcp_vfx_context_connect", "unity_open_mcp_vfx_context_disconnect",
+    "unity_open_mcp_vfx_context_set_property",
     "unity_open_mcp_vfx_block_add", "unity_open_mcp_vfx_block_remove",
     "unity_open_mcp_vfx_block_set_property", "unity_open_mcp_vfx_block_set_input",
     // timeline (com.unity.timeline — now in demo manifest)

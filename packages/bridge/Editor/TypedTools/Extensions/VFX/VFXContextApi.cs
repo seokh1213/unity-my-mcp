@@ -80,6 +80,51 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             }
         }
 
+        // Patch one CONTEXT-level [VFXSetting] by context id. Contexts carry
+        // authoring knobs that are settings, not input slots — VFXBasicSpawner's
+        // loopDuration / loopCount (LoopMode enums), delayBeforeLoop /
+        // delayAfterLoop (DelayMode enums), output blend modes, and so on — so
+        // neither block_set_property (which only resolves blocks) nor
+        // block_set_input reaches them.
+        //
+        // The write goes through VFXModel.SetSettingValue, which raises
+        // kSettingChanged; VFXSlotContainerModel.OnInvalidate answers that with
+        // ResyncSlots, so a setting that adds or removes input slots leaves the
+        // graph consistent before TrySave persists the resource + sub-assets.
+        internal static bool TrySetProperty(
+            string assetPath, string contextId, string property, string valueJson,
+            out string error, out string valueType)
+        {
+            valueType = null;
+            if (!VFXGraphAccess.TryLoad(
+                assetPath, out var resource, out var graph, out error)) return false;
+            var context = VFXGraphAccess.FindModel(
+                graph, contextId, VFXGraphAccess.ContextType);
+            if (context == null) return VFXGraphAccess.Fail("vfx_context_not_found", out error);
+            var field = VFXGraphAccess.FindSettingField(context.GetType(), property)
+                ?? VFXGraphAccess.FindField(context.GetType(), property);
+            if (field == null) return VFXGraphAccess.Fail("vfx_setting_not_found", out error);
+            // Enum-typed settings must be coerced to the DECLARED enum type;
+            // a raw JSON number/string would not assign.
+            if (!VFXGraphAccess.TryParseValue(valueJson, field.FieldType, out var parsed))
+                return VFXGraphAccess.Fail("vfx_value_type_unsupported", out error);
+            try
+            {
+                if (!TrySetSettingValue(context, field, parsed))
+                {
+                    field.SetValue(context, parsed);
+                    MarkSettingChanged(context);
+                }
+                valueType = field.FieldType.FullName;
+                return VFXGraphAccess.TrySave(assetPath, resource, graph, out error);
+            }
+            catch (Exception exception)
+            {
+                return VFXGraphAccess.Fail(
+                    "vfx_context_property_set_failed", exception, out error);
+            }
+        }
+
         internal static bool TryLink(
             string assetPath, string sourceId, int sourceSlot,
             string destinationId, int destinationSlot,
@@ -140,6 +185,39 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 graph, destinationId, VFXGraphAccess.ContextType);
             return source != null && destination != null
                 || VFXGraphAccess.Fail("vfx_context_not_found", out error);
+        }
+
+        // Preferred write path: VFXModel.SetSettingValue(name, value). It runs
+        // OnSettingModified + Invalidate(kSettingChanged) for us. Returns false
+        // when the model's own GetSetting cannot see the field (Unity's lookup
+        // misses privates declared on a base type) so the caller can fall back
+        // to a direct field write plus an explicit invalidation.
+        private static bool TrySetSettingValue(object context, FieldInfo field, object value)
+        {
+            var setter = context.GetType().GetMethod("SetSettingValue",
+                VFXGraphAccess.InstanceFlags, null,
+                new[] { typeof(string), typeof(object) }, null);
+            if (setter == null) return false;
+            var setting = context.GetType().GetMethod("GetSetting",
+                VFXGraphAccess.InstanceFlags, null, new[] { typeof(string) }, null)
+                ?.Invoke(context, new object[] { field.Name });
+            var resolved = setting == null ? null : VFXGraphAccess
+                .FindField(setting.GetType(), "field")?.GetValue(setting) as FieldInfo;
+            if (resolved == null) return false;
+            setter.Invoke(context, new[] { field.Name, value });
+            return true;
+        }
+
+        private static void MarkSettingChanged(object context)
+        {
+            if (context is UnityEngine.Object unityObject)
+                UnityEditor.EditorUtility.SetDirty(unityObject);
+            var causeType = VFXGraphAccess.ResolveEditor(
+                "UnityEditor.VFX.VFXModel+InvalidationCause");
+            if (causeType == null) return;
+            var cause = Enum.Parse(causeType, "kSettingChanged");
+            context.GetType().GetMethod("Invalidate", VFXGraphAccess.InstanceFlags,
+                null, new[] { causeType }, null)?.Invoke(context, new[] { cause });
         }
 
         private static void AddChild(object parent, object child)

@@ -41,8 +41,10 @@ export const gameobjectFind = makeTool(
           component: {
             type: "string",
             description:
-              "List mode: filter by component type name (class or full name). The GameObject must " +
-              "have a component whose type name matches.",
+              "List mode: filter by component type name. Accepts the class name ('VisualEffect') " +
+              "or the full name ('UnityEngine.VFX.VisualEffect') — including the `fullName` this " +
+              "tool prints in each result's component list — matched case-insensitively. " +
+              "Subclasses of a resolved type match too.",
           },
           root_only: {
             type: "boolean",

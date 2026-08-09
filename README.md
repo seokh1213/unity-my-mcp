@@ -16,13 +16,13 @@
 > 기반으로 확장한 프로젝트**입니다. MCP 서버, Unity Bridge, Verify, Hub와 대부분의
 > typed 도구 구조는 AlexeyPerov의 원본 구현에서 출발했습니다.
 
-현재 비교 기준인 Alexey upstream 0.9.0은 267개, 이 저장소는 300개의 built-in
+현재 비교 기준인 Alexey upstream 0.9.0은 267개, 이 저장소는 301개의 built-in
 도구를 제공합니다. 즉
 핵심 구조와 도구 대부분은 원본에서 왔고, 이 저장소는 그 위에 33개 도구와 프로젝트
 확장 기능을 추가한 형태입니다.
 
 Unity 프로젝트를 AI 에이전트로 조작하기 위한 MCP 서버입니다. 편집기 작업, 검증,
-에셋 분석, 진단 및 확장 도메인을 아우르는 **300개 typed 도구**를 제공합니다.
+에셋 분석, 진단 및 확장 도메인을 아우르는 **301개 typed 도구**를 제공합니다.
 
 ## 공식 MCP와 Alexey 원본에 없는 추가 기능
 
@@ -73,7 +73,7 @@ Editor를 다루는 일반적인 Scene·GameObject·Console 작업에는 공식 
 |---|---|---|
 | 지원 환경 | Unity 6 이상, 실행 중인 Editor 중심 | Unity 2022.3 이상, live Editor + headless batch + offline 읽기 |
 | 실행 구조 | Unity AI Assistant 패키지에 통합된 공식 MCP 경로 | Node stdio MCP 서버와 localhost Unity Bridge를 분리한 구조 |
-| 자동화 범위 | Scene, GameObject, component, console 등 일반 Editor 작업 | 300개 typed 도구, Shader Graph/VFX/Input System/Profiler/패키지·빌드 작업 |
+| 자동화 범위 | Scene, GameObject, component, console 등 일반 Editor 작업 | 301개 typed 도구, Shader Graph/VFX/Input System/Profiler/패키지·빌드 작업 |
 | 검증 방식 | Editor 권한과 Undo 중심 | `checkpoint → mutate → validate → delta`, 회귀 baseline과 표적 fix |
 | Editor가 꺼진 경우 | live project context를 사용할 수 없음 | 에셋·계층·컴파일 로그 offline 조회, 지원 도구의 batch 실행 |
 | CI와 반복 실행 | 공식 Unity 자동화 계층을 별도로 구성 | MCP CLI, headless 테스트, verify baseline을 저장소에 포함 |

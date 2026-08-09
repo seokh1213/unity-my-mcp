@@ -18,11 +18,11 @@
 > architecture originate in AlexeyPerov's implementation.
 
 At the current Alexey upstream 0.9.0 baseline, the upstream catalog contains
-267 built-in tools and this repository contains 300. Most of the architecture
+267 built-in tools and this repository contains 301. Most of the architecture
 and tool surface comes from upstream; this repository adds 33 built-in tools
 plus project-level extension capabilities.
 
-An MCP server for operating Unity projects with AI agents. It exposes **300
+An MCP server for operating Unity projects with AI agents. It exposes **301
 typed tools** across Editor workflows, validation, asset intelligence,
 diagnostics, and package-specific domains.
 
@@ -69,7 +69,7 @@ default path:
 |---|---|---|
 | Environment | Unity 6+, centered on a running Editor | Unity 2022.3+, live Editor, headless batch, and offline reads |
 | Runtime architecture | Official MCP path integrated into the Unity AI Assistant package | Separate Node stdio MCP server and localhost Unity Bridge |
-| Automation surface | General Editor operations such as scenes, GameObjects, components, and console | 300 typed tools including Shader Graph, VFX, Input System, Profiler, packages, and builds |
+| Automation surface | General Editor operations such as scenes, GameObjects, components, and console | 301 typed tools including Shader Graph, VFX, Input System, Profiler, packages, and builds |
 | Validation | Editor permissions and Undo | `checkpoint → mutate → validate → delta`, regression baselines, and targeted fixes |
 | Editor offline | No live project context | Offline asset, hierarchy, and compile-log reads; batch execution for supported tools |
 | CI and repetition | Requires separate official automation setup | MCP CLI, headless tests, and verify baselines included |

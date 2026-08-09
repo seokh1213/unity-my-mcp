@@ -90,6 +90,10 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
         // Open a .vfx asset in the VFX Graph editor window and return a
         // structured summary (context/block counts + exposed properties).
         // Non-mutating state change (opens a window) — Gate = Off.
+        //
+        // The exposed-property list is read off the editor model's VFXParameter
+        // nodes; graphModel.contexts[] carries each context's [VFXSetting] map
+        // so context_set_property has a read path to pair with.
         [BridgeTool("unity_open_mcp_vfx_open",
             Title = "VFX Graph: Open",
             IsMutating = false,
@@ -99,9 +103,12 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
         [System.ComponentModel.Description(
             "Open a VisualEffectGraph (.vfx) asset in the VFX Graph editor " +
             "window and return a structured summary (context count, block " +
-            "count, exposed property count, property names). Read-only window " +
-            "bring-up — Gate is Off. Address the graph by asset_path " +
-            "('Assets/.../*.vfx'). Requires com.unity.visualeffectgraph.")]
+            "count, exposed property count, property names) plus graphModel — " +
+            "exact context ids, each context's current settings map, block " +
+            "ids/types, and flow edges. Read the settings map before writing " +
+            "one with vfx_context_set_property. Read-only window bring-up — " +
+            "Gate is Off. Address the graph by asset_path ('Assets/.../*.vfx'). " +
+            "Requires com.unity.visualeffectgraph.")]
         public static string Open(string asset_path = null)
         {
             if (string.IsNullOrEmpty(asset_path))

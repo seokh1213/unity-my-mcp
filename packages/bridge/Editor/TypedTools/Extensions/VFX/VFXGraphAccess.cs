@@ -23,6 +23,14 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
         internal static readonly Type GraphType = ResolveEditor("UnityEditor.VFX.VFXGraph");
         internal static readonly Type ContextType = ResolveEditor("UnityEditor.VFX.VFXContext");
         internal static readonly Type BlockType = ResolveEditor("UnityEditor.VFX.VFXBlock");
+        internal static readonly Type ParameterType =
+            ResolveEditor("UnityEditor.VFX.VFXParameter");
+        // [VFXSetting] marks the serialized fields the VFX Graph inspector shows
+        // as "settings" (as opposed to input slots). Contexts carry their
+        // authoring knobs there — VFXBasicSpawner.loopDuration / loopCount /
+        // delayBeforeLoop / delayAfterLoop, output blend modes, and so on.
+        internal static readonly Type SettingAttributeType =
+            ResolveEditor("UnityEditor.VFX.VFXSettingAttribute");
 
         internal static bool TryCreate(string assetPath, out string error)
         {
@@ -200,7 +208,9 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             sb.Append("\"position\":[")
                 .Append(position.x.ToString("R", CultureInfo.InvariantCulture)).Append(',')
                 .Append(position.y.ToString("R", CultureInfo.InvariantCulture));
-            sb.Append("],\"blocks\":[");
+            sb.Append("],\"settings\":");
+            AppendSettings(sb, context);
+            sb.Append(",\"blocks\":[");
             var blocks = ReadChildren(context).Where(model => BlockType.IsInstanceOfType(model)).ToArray();
             for (var index = 0; index < blocks.Length; index++)
             {
@@ -245,6 +255,136 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             }
         }
 
+        // Emit a model's [VFXSetting] fields as a flat `{name: value}` map.
+        // This is the READ side of context_set_property / block_set_property:
+        // without it an agent has no way to see the current value of a
+        // context-level knob before writing one. Values are rendered as JSON
+        // scalars (enums as their member name, numbers/bools bare, everything
+        // else as a string) — the same spellings `value_json` accepts.
+        private static void AppendSettings(StringBuilder sb, object model)
+        {
+            sb.Append('{');
+            var first = true;
+            foreach (var field in EnumerateSettingFields(model.GetType()))
+            {
+                object value;
+                try { value = field.GetValue(model); }
+                catch { continue; }
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(VFXJson.Esc(field.Name)).Append(':');
+                AppendSettingValue(sb, value);
+            }
+            sb.Append('}');
+        }
+
+        private static void AppendSettingValue(StringBuilder sb, object value)
+        {
+            switch (value)
+            {
+                case null:
+                    sb.Append("null");
+                    return;
+                case bool flag:
+                    sb.Append(flag ? "true" : "false");
+                    return;
+                case Enum enumeration:
+                    // Name, not ordinal — `value_json` accepts either, and the
+                    // name is the readable half of the pair.
+                    sb.Append(VFXJson.Esc(enumeration.ToString()));
+                    return;
+                case float number:
+                    sb.Append(number.ToString("R", CultureInfo.InvariantCulture));
+                    return;
+                case double number:
+                    sb.Append(number.ToString("R", CultureInfo.InvariantCulture));
+                    return;
+                case int or uint or long or ulong or short or ushort or byte or sbyte:
+                    sb.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+                    return;
+                default:
+                    sb.Append(VFXJson.Esc(value.ToString()));
+                    return;
+            }
+        }
+
+        // Walk the whole hierarchy with DeclaredOnly so PRIVATE settings
+        // declared on a base type are visible too — Type.GetFields with
+        // NonPublic only reports privates declared on that exact type, which is
+        // why VFXModel.GetSettings can miss inherited ones.
+        internal static IEnumerable<FieldInfo> EnumerateSettingFields(Type type)
+        {
+            if (SettingAttributeType == null) yield break;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (var current = type; current != null; current = current.BaseType)
+            {
+                foreach (var field in current.GetFields(InstanceFlags | BindingFlags.DeclaredOnly))
+                {
+                    if (!seen.Add(field.Name)) continue;
+                    bool isSetting;
+                    try { isSetting = field.GetCustomAttributes(SettingAttributeType, true).Length > 0; }
+                    catch { continue; }
+                    if (isSetting) yield return field;
+                }
+            }
+        }
+
+        // Resolve a [VFXSetting] field by name (case-insensitive fallback so an
+        // agent copying a label out of the inspector still lands).
+        internal static FieldInfo FindSettingField(Type type, string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            FieldInfo loose = null;
+            foreach (var field in EnumerateSettingFields(type))
+            {
+                if (field.Name == name) return field;
+                if (loose == null && string.Equals(field.Name, name,
+                    StringComparison.OrdinalIgnoreCase)) loose = field;
+            }
+            return loose;
+        }
+
+        // Any serialized instance field, settings or not (block_set_property
+        // patches `m_UICollapsed` and friends this way).
+        internal static FieldInfo FindField(Type type, string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            for (var current = type; current != null; current = current.BaseType)
+            {
+                var field = current.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
+                if (field != null) return field;
+            }
+            return null;
+        }
+
+        // Exposed graph parameters (the `properties` an agent can drive on a
+        // VisualEffect component at runtime). Read off the editor graph model —
+        // VFXParameter.exposed / .exposedName — because the runtime
+        // VisualEffectAsset carries no reflectable property catalogue.
+        internal static string BuildExposedPropertiesJson(object graph, out int count)
+        {
+            count = 0;
+            var sb = new StringBuilder(128);
+            sb.Append('[');
+            if (ParameterType == null) { sb.Append(']'); return sb.ToString(); }
+            foreach (var parameter in EnumerateModels(graph))
+            {
+                if (!ParameterType.IsInstanceOfType(parameter)) continue;
+                var exposed = FindProperty(parameter.GetType(), "exposed")
+                    ?.GetValue(parameter) as bool?;
+                if (exposed != true) continue;
+                var name = FindProperty(parameter.GetType(), "exposedName")
+                    ?.GetValue(parameter)?.ToString();
+                if (string.IsNullOrEmpty(name)) name = ReadString(parameter, "name");
+                if (string.IsNullOrEmpty(name)) continue;
+                if (count > 0) sb.Append(',');
+                sb.Append(VFXJson.Esc(name));
+                count++;
+            }
+            sb.Append(']');
+            return sb.ToString();
+        }
+
         private static string ReadString(object model, string property)
         {
             return FindProperty(model.GetType(), property)
@@ -255,6 +395,81 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
         {
             var value = FindProperty(model.GetType(), "position")?.GetValue(model);
             return value is Vector2 position ? position : Vector2.zero;
+        }
+
+        // Coerce a JSON literal to a target CLR type. Shared by the block-input
+        // and context-setting write paths so both accept the same spellings:
+        // scalars, enum member names OR ordinals, and `[x,y,z,w]` vectors.
+        internal static bool TryParseValue(string json, Type type, out object value)
+        {
+            value = null;
+            if (type == null) return false;
+            var scalar = (json ?? "").Trim().Trim('"');
+            if (type == typeof(string)) { value = scalar; return true; }
+            if (type == typeof(bool) && bool.TryParse(scalar, out var boolean))
+            { value = boolean; return true; }
+            if (type.IsEnum) return TryParseEnum(scalar, type, out value);
+            if (TryParseNumber(scalar, type, out value)) return true;
+            var numbers = ParseNumbers(json);
+            if (type == typeof(Vector2) && numbers.Length >= 2)
+            { value = new Vector2(numbers[0], numbers[1]); return true; }
+            if (type == typeof(Vector3) && numbers.Length >= 3)
+            { value = new Vector3(numbers[0], numbers[1], numbers[2]); return true; }
+            if (type == typeof(Vector4) && numbers.Length >= 4)
+            { value = new Vector4(numbers[0], numbers[1], numbers[2], numbers[3]); return true; }
+            if (type == typeof(Color) && numbers.Length >= 3)
+            { value = new Color(numbers[0], numbers[1], numbers[2], numbers.Length > 3 ? numbers[3] : 1); return true; }
+            var vectorField = type.GetField("vector", InstanceFlags);
+            if (vectorField?.FieldType == typeof(Vector3) && numbers.Length >= 3)
+            {
+                value = Activator.CreateInstance(type);
+                vectorField.SetValue(value, new Vector3(numbers[0], numbers[1], numbers[2]));
+                return true;
+            }
+            return false;
+        }
+
+        // Enum settings arrive either as the member name ("Constant") or as the
+        // ordinal an agent read out of the serialized YAML (1). Accept both, and
+        // never throw — Enum.Parse on an unknown name would otherwise surface as
+        // an opaque *_set_failed instead of a value-type error.
+        private static bool TryParseEnum(string scalar, Type type, out object value)
+        {
+            value = null;
+            if (long.TryParse(scalar, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out var ordinal))
+            {
+                value = Enum.ToObject(type, ordinal);
+                return true;
+            }
+            try { value = Enum.Parse(type, scalar, true); return true; }
+            catch (ArgumentException) { return false; }
+            catch (OverflowException) { return false; }
+        }
+
+        private static bool TryParseNumber(string scalar, Type type, out object value)
+        {
+            value = null;
+            if (!double.TryParse(scalar, NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var number)) return false;
+            if (type == typeof(float)) value = (float)number;
+            else if (type == typeof(double)) value = number;
+            else if (type == typeof(int)) value = (int)number;
+            else if (type == typeof(uint)) value = (uint)Math.Max(0, number);
+            else if (type == typeof(long)) value = (long)number;
+            else return false;
+            return true;
+        }
+
+        private static float[] ParseNumbers(string json)
+        {
+            var cleaned = (json ?? "").Trim().Trim('[', ']', '{', '}');
+            return cleaned.Split(',').Select(part =>
+            {
+                var value = part.Contains(":") ? part.Substring(part.IndexOf(':') + 1) : part;
+                return float.TryParse(value.Trim(), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var number) ? number : float.NaN;
+            }).Where(number => !float.IsNaN(number)).ToArray();
         }
 
         internal static PropertyInfo FindProperty(Type type, string name)

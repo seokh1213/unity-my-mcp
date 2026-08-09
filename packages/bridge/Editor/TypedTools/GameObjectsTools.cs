@@ -238,6 +238,18 @@ namespace UnityOpenMcpBridge.TypedTools
             var nameContains = JsonBody.GetString(body, "name_contains");
             var rootOnly = JsonBody.GetBool(body, "root_only", false);
 
+            // Resolve the component filter to a Type ONCE. GameObject
+            // .GetComponent(string) matches the class name only, so a caller
+            // feeding back the `fullName` this very tool prints in each result's
+            // component list ("UnityEngine.SkinnedMeshRenderer") used to get a
+            // silent zero-match. Route through the same resolver component_get's
+            // `type_name` uses (full name first, class-name fallback); when it
+            // cannot resolve, fall back to a name comparison over the object's
+            // components so the filter stays case-insensitive on both spellings.
+            var componentType = ComponentsTools.ResolveComponentType(componentFilter);
+            if (componentType != null && !typeof(Component).IsAssignableFrom(componentType))
+                componentType = null;
+
             var matches = new List<GameObject>();
             for (var i = 0; i < SceneManager.sceneCount; i++)
             {
@@ -247,12 +259,12 @@ namespace UnityOpenMcpBridge.TypedTools
                 {
                     if (rootOnly)
                     {
-                        if (Matches(root, nameContains, tagFilter, componentFilter))
+                        if (Matches(root, nameContains, tagFilter, componentFilter, componentType))
                             matches.Add(root);
                     }
                     else
                     {
-                        CollectMatches(root, matches, nameContains, tagFilter, componentFilter);
+                        CollectMatches(root, matches, nameContains, tagFilter, componentFilter, componentType);
                     }
                     if (matches.Count >= maxResults) break;
                 }
@@ -856,22 +868,42 @@ namespace UnityOpenMcpBridge.TypedTools
             t.localScale = scale;
         }
 
-        private static bool Matches(GameObject go, string nameContains, string tag, string component)
+        private static bool Matches(GameObject go, string nameContains, string tag,
+            string component, System.Type componentType)
         {
             if (!string.IsNullOrEmpty(nameContains) && go.name.IndexOf(nameContains, System.StringComparison.Ordinal) < 0)
                 return false;
             if (!string.IsNullOrEmpty(tag) && go.tag != tag)
                 return false;
-            if (!string.IsNullOrEmpty(component) && go.GetComponent(component) == null)
+            if (!string.IsNullOrEmpty(component) && !HasComponent(go, component, componentType))
                 return false;
             return true;
         }
 
-        private static void CollectMatches(GameObject go, List<GameObject> sink, string nameContains, string tag, string component)
+        // The tool's schema promises "class or full name". Prefer the resolved
+        // Type (also catches subclasses, matching GetComponent semantics); when
+        // the name did not resolve to a loaded type, compare against each live
+        // component's class name AND full name, case-insensitively.
+        private static bool HasComponent(GameObject go, string component, System.Type componentType)
         {
-            if (Matches(go, nameContains, tag, component)) sink.Add(go);
+            if (componentType != null) return go.GetComponent(componentType) != null;
+            foreach (var candidate in go.GetComponents<Component>())
+            {
+                if (candidate == null) continue;
+                var type = candidate.GetType();
+                if (string.Equals(type.Name, component, System.StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(type.FullName, component, System.StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void CollectMatches(GameObject go, List<GameObject> sink, string nameContains,
+            string tag, string component, System.Type componentType)
+        {
+            if (Matches(go, nameContains, tag, component, componentType)) sink.Add(go);
             foreach (Transform child in go.transform)
-                CollectMatches(child.gameObject, sink, nameContains, tag, component);
+                CollectMatches(child.gameObject, sink, nameContains, tag, component, componentType);
         }
 
         private static bool IsTagValid(string tag)
