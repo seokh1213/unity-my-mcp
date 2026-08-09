@@ -150,11 +150,41 @@ For `bridge_compile_failed` / `bridge_offline`: call `**unity_open_mcp_read_comp
 
 ## Editor fd-exhaustion recovery (Bee build-driver hang)
 
-Long Editor sessions with many domain reloads leak file-descriptor numbers until one crosses Mono's internal ~1024 ceiling, and Mono's IOSelector refuses to register it — `System.NotSupportedException: Could not register to wait for file descriptor N` thrown from the Bee build driver. The Editor **hangs mid-build and never recovers on its own**; there is no C# error to fix. The bridge dies with it. Three always-visible local tools cover this failure mode:
+Heavy Editor operations open file descriptors in large transient bursts. When a burst pushes an fd number past Mono's internal ceiling, its IOSelector refuses to register it — `System.NotSupportedException: Could not register to wait for file descriptor N` thrown from the Bee build driver. The Editor **hangs mid-build and never recovers on its own**; there is no C# error to fix. The bridge dies with it. Three always-visible local tools cover this failure mode:
 
 - **Diagnose (reactive):** `unity_open_mcp_read_compile_errors` surfaces an `editor_fd_exhaustion` issue kind (with restart hint) from the same `Editor.log` tail that carries CSxxxx errors.
 - **Kill (reactive):** `unity_open_mcp_restart_editor` with `confirm: true` terminates the hung Unity (SIGTERM → SIGKILL on macOS/Linux; `taskkill /T /F` on Windows). It refuses when the `editor_fd_exhaustion` signature is absent — never restart on a fixable compile failure. When the resolved `Editor.log` does not carry the signature **but the bridge is still reachable**, it falls back to scanning the live Unity console (`unity_senses_read_console`) — the Bee driver exception is raised into the console independently of whichever log file the resolver picked; the response reports `signatureSource: "editor_log"` or `"live_console"` so you can tell which confirmed it. **Relaunch is NOT automatic** (the Hub owns the interactive-Editor launch recipe); the response tells the operator to relaunch via the Hub, then poll `bridge_status` until `running`.
 - **Predict (proactive):** `unity_open_mcp_resource_pressure` samples the live Unity process's fd usage and reports headroom against Mono's ~1024 fd ceiling (NOT the OS soft limit, which is misleading for a GUI-launched Unity on macOS). Returns `state` (`ok`/`warn`/`critical`/`unknown`), a `trend` (`stable`/`rising`/`leaking` — a monotonic climb across successive samples is the leak signature), and the session-scoped sample ring. Sample after heavy automation to catch fd growth before the Editor hangs.
+
+**Prevention beats recovery — pace the Editor.** Measured on Unity 6000.5.2f1 / macOS, EffectStudy:
+
+| Sample | fds |
+|---|---|
+| Idle Editor | ~300 |
+| During play mode | ~299 |
+| Immediately after exiting play mode | **~1105** |
+| 30 s after exiting play mode | ~301 |
+| Frozen Editor at the moment of the hang | 2843 (2783 of them `REG`) |
+
+Two conclusions the older "slow leak" framing got wrong:
+
+- It is **not** a steady leak. A single refresh / recompile / play transition spikes by hundreds-to-thousands of fds and drains back to baseline in **~30 seconds**. The 2843 seen at the hang was that spike frozen in place, i.e. the symptom, not the cause.
+- Gate-enforcing MCP calls do **not** leak. Repeated `material_set_property` / `scene_focus` moved fds 286 → 302 on the first call (cache warm-up) and then stayed flat. Socket counts (`IPv4`) held at 14-16 for a whole session — the bridge is not the leak.
+
+The failure mode is therefore *stacking*: firing the next heavy operation before the previous burst drains. A human clicking through the Editor never goes fast enough; an agent does it trivially. Three rules:
+
+1. **Batch C# edits and compile once.** Never edit → refresh → edit → refresh.
+2. **Leave 30+ seconds between refresh, recompile, and play-mode transitions.**
+3. **Never chain play enter/exit cycles back to back.**
+
+Measure it directly when in doubt (`resource_pressure` reports the same thing, but this works even when the bridge is down):
+
+```bash
+lsof -p $(pgrep -x Unity | head -1) | wc -l
+lsof -p <pid> | awk 'NR>1{print $5}' | sort | uniq -c | sort -rn   # REG = Unity churn, IPv4 = bridge sockets
+```
+
+Do **not** raise the OS fd limit to work around this. The observed failure was at fd 2493 while `launchctl limit maxfiles` was 256 and Unity already held 2800+ — Unity raises its own soft limit at startup, so the OS limit is not the binding constraint. The ceiling lives in Mono's IOSelector and does not move with `ulimit`.
 
 **Workflow.** After heavy automation, call `resource_pressure`. When `state` is `warn`/`critical` or `trend.state` is `leaking`, surface the risk to the operator (recommend saving scene work + planning a restart) — do NOT call `restart_editor` yet (the Editor is still healthy). Once `read_compile_errors` reports an actual `editor_fd_exhaustion` issue (the Editor is hung), call `restart_editor` with `confirm: true`, then tell the operator to relaunch via the Hub. Both tools act on the OS process — neither depends on the bridge being reachable.
 
