@@ -101,4 +101,18 @@ export const manageTools = makeTool(
           },
         },
   },
+  {
+    type: "object",
+    properties: {
+      action: { enum: ["list_groups", "activate", "deactivate", "reset", "suggest", "activate_for"] },
+      group: { type: "string" },
+      changed: { type: "boolean" },
+      groups: { type: "array", items: { type: "object" } },
+      activeGroups: { type: "array", items: { type: "string" } },
+      message: { type: "string" },
+      note: { type: "string" },
+      _source: { enum: ["local", "live", "offline", "batch"] },
+    },
+    additionalProperties: true,
+  },
 );

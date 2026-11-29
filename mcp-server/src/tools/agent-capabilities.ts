@@ -61,4 +61,15 @@ export const agentCapabilities = makeTool(
           },
         },
   },
+  {
+    type: "object",
+    properties: {
+      tools: { type: "array", items: { type: "object" } },
+      rules: { type: "array", items: { type: "object" } },
+      fixes: { type: "array", items: { type: "object" } },
+      toolGroups: { type: "array", items: { type: "object" } },
+      _source: { enum: ["local", "live", "offline", "batch"] },
+    },
+    additionalProperties: true,
+  },
 );

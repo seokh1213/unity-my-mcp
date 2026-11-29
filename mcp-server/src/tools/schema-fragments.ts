@@ -145,6 +145,7 @@ export function makeTool(
   name: string,
   description: string,
   body: ToolSchemaBody,
+  outputSchema?: Tool["outputSchema"],
 ): Tool {
   return {
     name,
@@ -156,5 +157,6 @@ export function makeTool(
       ...(body.oneOf !== undefined ? { oneOf: body.oneOf } : {}),
       additionalProperties: false,
     }),
+    ...(outputSchema !== undefined ? { outputSchema } : {}),
   };
 }

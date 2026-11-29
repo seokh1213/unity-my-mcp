@@ -23,7 +23,7 @@ Skill for AI agents driving the Unity Input System in a project through the `uni
 
 ## Tool prefix
 
-All tools in this pack use `unity_open_mcp_inputsystem_*`. Mutating tools target a `.inputactions` asset path — every mutator runs the full gate path with `paths_hint` scoped to that asset; the read-only tool (`inputsystem_get`) is gate-free.
+All tools in this pack use `unity_open_mcp_inputsystem_*`. Asset-authoring mutators target a `.inputactions` path — every one runs the full gate path with `paths_hint` scoped to that asset — and `inputsystem_get` is gate-free. The PlayMode simulation / record / replay tools mutate runtime state or `Library` traces only, so they are gate-free and take no `paths_hint`.
 
 ## What is an InputActionAsset?
 
@@ -91,6 +91,44 @@ Each part is one entry in `parts_json` with `name`, `path`, and optional `groups
 
 Add a `Gamepad` control scheme, then add bindings with `groups: "Gamepad"` alongside the keyboard bindings. A binding with no `groups` fires under every scheme.
 
+## Canonical workflow: PlayMode input and replay
+
+1. Enter Play Mode with `editor_set_state` and wait until `ping.isPlaying` is
+   true. Runtime input tools refuse Edit Mode.
+2. Use `inputsystem_input_send` for a single control. Example: send `1` to
+   `<Keyboard>/space` with `hold_seconds: 0.1` for a press/release.
+3. For movement or UI flows, use `inputsystem_sequence_play` with an array of
+   `{at_seconds, control_path, value_json}`. `value_json` is a JSON value encoded
+   as a string, such as `"1"` or `"[0.5,-1]"`.
+4. Poll `inputsystem_runtime_status`; cancel a bad timeline with
+   `inputsystem_sequence_cancel`.
+5. To capture a human or synthetic run, call `inputsystem_record_start`, drive
+   inputs, then `inputsystem_record_stop`. The trace is written beneath
+   `Library/UnityOpenMCP/InputRecordings` and never enters source control.
+6. Replay with `inputsystem_replay` using `timed` (original timing), `frames`
+   (recorded update boundaries), or `immediate` (queue all now). New temporary
+   devices are the safe default. Stop early with `inputsystem_replay_stop`.
+
+### Deterministic WASD sequence
+
+```json
+[
+  {"at_seconds":0,"control_path":"<Keyboard>/w","value_json":"1"},
+  {"at_seconds":0.5,"control_path":"<Keyboard>/w","value_json":"0"},
+  {"at_seconds":0.5,"control_path":"<Keyboard>/space","value_json":"1"},
+  {"at_seconds":0.6,"control_path":"<Keyboard>/space","value_json":"0"}
+]
+```
+
+Take a `unity_senses_screenshot` or inspect scene components before and after
+the sequence. Input injection confirms behavior; it does not by itself prove
+the expected game-state transition.
+
+These tools queue Input System control values, so `InputAction` callbacks see
+them. The `inputsim_*` tools in the `input-simulation` group dispatch one level
+lower — uGUI pointer events and device state — and are the better fit for
+clicking a named on-screen control.
+
 ## Error codes
 
 | Code | Meaning |
@@ -102,6 +140,12 @@ Add a `Gamepad` control scheme, then add bindings with `groups: "Gamepad"` along
 | `actionmap_not_found` / `action_not_found` | Map or action name does not exist in the asset. |
 | `actionmap_already_exists` / `action_already_exists` / `controlscheme_already_exists` | Duplicate name. |
 | `missing_parameter` | A required parameter was empty. |
+| `play_mode_required` | A runtime input/record/replay tool was called in Edit Mode. |
+| `input_control_not_found` / `input_device_layout_not_found` | The control path or device layout could not be resolved. |
+| `input_value_unsupported` | The JSON value does not match the control value type. |
+| `input_recording_active` / `input_recording_not_active` | Recording lifecycle conflict. |
+| `input_recording_exists` / `input_recording_not_found` | Recording id collision or missing trace. |
+| `input_replay_active` | A replay is already running. Stop it before starting another. |
 
 ## Tool reference
 
@@ -114,5 +158,11 @@ Add a `Gamepad` control scheme, then add bindings with `groups: "Gamepad"` along
 | `inputsystem_binding_composite_add` | yes | editor_settle | Adds a composite binding (2DVector / 1DAxis / …). |
 | `inputsystem_controlscheme_add` | yes | editor_settle | Adds a control scheme + device requirements. |
 | `inputsystem_get` | no | none | Reads the full asset structure. |
+| `inputsystem_input_send` | runtime | none | Queue one control value and optional timed release. Play Mode only. |
+| `inputsystem_sequence_play` / `sequence_cancel` | runtime | none | Schedule/cancel a bounded input timeline. |
+| `inputsystem_runtime_status` | no | none | Read sequence, recording, and replay progress. |
+| `inputsystem_record_start` / `record_stop` | runtime/Library | none | Capture an InputEventTrace and persist it under `Library`. |
+| `inputsystem_recordings_list` | no | none | List persisted `.inputtrace` files. |
+| `inputsystem_replay` / `replay_stop` | runtime | none | Replay/stop a trace using temporary devices by default. |
 
-Every mutating tool requires a non-empty `paths_hint` scoped to the `.inputactions` asset path — the gate has no whole-project fallback.
+Every `.inputactions` mutator requires a non-empty `paths_hint` scoped to the asset path — the gate has no whole-project fallback. PlayMode runtime tools are live-only and gate-free.

@@ -17,6 +17,7 @@ This file is the index for external interfaces and protocol contracts exposed by
 | [`api/project-commands.md`](api/project-commands.md) | Project-owned command declaration, discovery, invocation, schemas, and safety boundaries. |
 | [`api/jobs.md`](api/jobs.md) | Asynchronous job lifecycle, observation, idempotency, cancellation, retention, and adapters. |
 | [`api/resources.md`](api/resources.md) | MCP resource URIs, payload shapes, and resource router behavior. |
+| [`api/restricted-csharp.md`](api/restricted-csharp.md) | Read-only Roslyn expression surface, snapshot DTOs, allow-list, and bounds. |
 
 ## Contract boundaries
 

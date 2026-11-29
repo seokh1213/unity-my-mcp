@@ -47,4 +47,22 @@ export const editorStatus = makeTool(
       },
     },
   },
+  {
+    type: "object",
+    properties: {
+      isPlaying: { type: "boolean" },
+      isCompiling: { type: "boolean" },
+      isPaused: { type: "boolean" },
+      currentScene: { type: "string" },
+      unityVersion: { type: "string" },
+      editorType: { type: "string" },
+      connected: { type: "boolean" },
+      projectPath: { type: "string" },
+      bridgeVersion: { type: "string" },
+      mode: { type: "string" },
+      _source: { enum: ["local", "live", "offline", "batch"] },
+      _route: { type: "object" },
+    },
+    additionalProperties: true,
+  },
 );

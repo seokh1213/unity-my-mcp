@@ -27,6 +27,7 @@ definitions live in `mcp-server/src/tools/`.
 | [Project commands](project-commands.md) | Editor-only authoring, typed list/describe/invoke, schema versions and safety boundaries. |
 | [Asynchronous jobs](jobs.md) | Job lifecycle, observation, idempotency, cancellation, retention and adapter contracts. |
 | [MCP resources](resources.md) | Resource URIs, payloads, and resource routing. |
+| [Restricted C# snapshot queries](restricted-csharp.md) | Read-only expression surface, snapshot DTOs, allow-list, and resource bounds. |
 
 ## Tool families
 
