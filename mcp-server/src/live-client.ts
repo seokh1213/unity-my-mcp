@@ -2238,11 +2238,14 @@ export class LiveClient implements Router {
     // Serving tools/list must not stall on a busy editor. One short attempt,
     // then a TTL-long quiet period, is enough for the project-defined tool
     // surface (the built-in catalog is local and unaffected).
-    if (this.bridgeToolsCache.recentlyFailed()) return null;
-    const fresh = await this.fetchBridgeToolsNow(800);
-    if (fresh !== null) this.bridgeToolsCache.record(fresh);
-    else this.bridgeToolsCache.recordFailure();
-    return fresh;
+    if (this.bridgeToolsCache.recentlyFailed()) return this.bridgeToolsCache.lastKnown();
+    const fresh = await this.fetchBridgeToolsNow(1_500);
+    if (fresh !== null) {
+      this.bridgeToolsCache.record(fresh);
+      return fresh;
+    }
+    this.bridgeToolsCache.recordFailure();
+    return this.bridgeToolsCache.lastKnown();
   }
 
   /**

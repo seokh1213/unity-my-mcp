@@ -90,14 +90,20 @@ export class BridgeToolsCache {
    * is deterministic (does not race the clock on a fast machine).
    */
   get(ttlMs: number = readBridgeToolsTtlMs()): BridgeToolsInventory | null {
-    if (ttlMs <= 0) {
-      this.failedAtMs = null;
-      return null;
-    }
+    if (ttlMs <= 0) return null;
     const e = this.entry;
     if (e === null) return null;
     if (Date.now() - e.asOfMs > ttlMs) return null;
     return e.inventory;
+  }
+
+  /**
+   * The last inventory seen, regardless of age. A failed refetch during a
+   * compile or a busy main thread must not hide the project-defined tool
+   * surface for the whole TTL when a slightly stale list will do.
+   */
+  lastKnown(): BridgeToolsInventory | null {
+    return this.entry?.inventory ?? null;
   }
 
   /** True when a recent fetch failed and the TTL has not elapsed yet. */

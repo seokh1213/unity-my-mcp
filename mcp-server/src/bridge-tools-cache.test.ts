@@ -49,8 +49,7 @@ test("BridgeToolsCache expires entries past the TTL", async () => {
   assert.equal(cache.get(1), null, "past TTL must NOT serve");
 });
 
-test("BridgeToolsCache isolates the cached Set from caller mutations", () => {
-  // The cache shallow-clones the Set on record(); a caller mutating its own
+test("BridgeToolsCache isolates the cached Set from caller mutations", () => {  // The cache shallow-clones the Set on record(); a caller mutating its own
   // copy must NOT poison the cached inventory (otherwise a follow-up call
   // would see the mutated set and skip a needed refetch).
   const cache = new BridgeToolsCache();
@@ -122,4 +121,24 @@ test("readBridgeToolsTtlMs: unparseable / negative / whitespace values fall back
   }
   if (prev === undefined) delete process.env.UNITY_OPEN_MCP_TOOLS_CACHE_TTL_MS;
   else process.env.UNITY_OPEN_MCP_TOOLS_CACHE_TTL_MS = prev;
+});
+
+test("BridgeToolsCache remembers a failed fetch for one TTL window", async () => {
+  const cache = new BridgeToolsCache();
+  cache.recordFailure();
+  assert.equal(cache.recentlyFailed(), true, "just-failed fetch must be marked");
+  await new Promise<void>((resolve) => setTimeout(() => resolve(), 5));
+  assert.equal(cache.recentlyFailed(1), false, "the marker expires with the TTL");
+  cache.record(makeInventory());
+  assert.equal(cache.recentlyFailed(), false, "a successful fetch clears it");
+});
+
+test("BridgeToolsCache keeps the last inventory past the TTL for a stale fallback", async () => {
+  const cache = new BridgeToolsCache();
+  cache.record(makeInventory(["stale.tool"]));
+  await new Promise<void>((resolve) => setTimeout(() => resolve(), 5));
+  assert.equal(cache.get(1), null, "expired entries are not fresh");
+  const stale = cache.lastKnown();
+  assert.ok(stale, "the last inventory survives expiry");
+  assert.deepEqual(Array.from(stale!.tools), ["stale.tool"]);
 });
