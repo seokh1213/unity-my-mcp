@@ -95,7 +95,10 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             AssetDatabase.ImportAsset(subgraph_path);
             if (AssetDatabase.LoadAssetAtPath<Object>(subgraph_path) == null)
             {
-                try { System.IO.File.Delete(subgraph_path); } catch { }
+                // DeleteAsset also removes the .meta; a bare File.Delete left an
+                // orphan meta behind for a file that never existed.
+                try { AssetDatabase.DeleteAsset(subgraph_path); }
+                catch { try { System.IO.File.Delete(subgraph_path); } catch { } }
                 return Failure("shadergraph_import_failed",
                     $"Created '{subgraph_path}' but Unity did not import it.");
             }
