@@ -61,6 +61,7 @@ namespace UnityOpenMcpBridge.TypedTools
             // starts on exactly such a shell. Save it into Library first: that
             // gives the scene a path outside the asset database, so its objects
             // survive, nothing is imported, and the additive create can proceed.
+            var parkedScenes = new List<ParkedScene>();
             if (mode == NewSceneMode.Additive)
             {
                 for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
@@ -70,6 +71,7 @@ namespace UnityOpenMcpBridge.TypedTools
 
                     var parked = "Library/UnityOpenMcp/TempScenes/Untitled_"
                                  + System.DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff") + "_" + i + ".unity";
+                    var wasDirty = loaded.isDirty;
                     bool savedToLibrary;
                     try
                     {
@@ -86,6 +88,12 @@ namespace UnityOpenMcpBridge.TypedTools
                         return ToolDispatchResult.Fail("create_failed",
                             $"An untitled scene is open, so Unity refuses an additive create, and it could not be " +
                             $"parked at '{parked}'. Save or close that scene first.");
+                    parkedScenes.Add(new ParkedScene
+                    {
+                        Scene = loaded,
+                        Path = parked,
+                        WasDirty = wasDirty,
+                    });
                 }
             }
 
@@ -128,10 +136,75 @@ namespace UnityOpenMcpBridge.TypedTools
             // but name should not silently drift.
             scene = SyncCreatedSceneName(scene, normalized);
 
+            // Parking exists only to let NewScene run. A clean source scene has
+            // no content worth keeping, so close it and delete the Library copy
+            // instead of leaving it in the open-scene list forever. A dirty one
+            // held the only copy of the user's work, so keep it and say so.
+            var parkedJson = new StringBuilder();
+            var parkedKept = 0;
+            foreach (var parked in parkedScenes)
+            {
+                if (!parked.WasDirty)
+                {
+                    try
+                    {
+                        if (parked.Scene.IsValid() && parked.Scene.isLoaded
+                            && UnityEngine.SceneManagement.SceneManager.sceneCount > 1)
+                            EditorSceneManager.CloseScene(parked.Scene, true);
+                        if (System.IO.File.Exists(parked.Path))
+                            System.IO.File.Delete(parked.Path);
+                    }
+                    catch { /* best effort: the scene is already created */ }
+                    continue;
+                }
+                if (parkedKept++ > 0) parkedJson.Append(',');
+                parkedJson.Append("{\"path\":\"")
+                    .Append(BridgeJson.EscapeString(parked.Path))
+                    .Append("\",\"wasDirty\":true}");
+            }
+
             var sb = new StringBuilder(128);
             sb.Append("{\"status\":\"ok\",\"action\":\"created\",");
-            sb.Append("\"scene\":").Append(BuildSceneShallow(scene)).Append('}');
+            sb.Append("\"scene\":").Append(BuildSceneShallow(scene));
+            if (parkedKept > 0)
+                sb.Append(",\"parkedScenes\":[").Append(parkedJson).Append(']');
+            sb.Append('}');
             return ToolDispatchResult.Ok(sb.ToString());
+        }
+
+        private sealed class ParkedScene
+        {
+            public Scene Scene;
+            public string Path;
+            public bool WasDirty;
+        }
+
+        // Parked copies are Library state; anything older than a day is left
+        // over from a crash or a test run.
+        [InitializeOnLoadMethod]
+        private static void SweepParkedScenes()
+        {
+            const string directory = "Library/UnityOpenMcp/TempScenes";
+            try
+            {
+                if (!System.IO.Directory.Exists(directory)) return;
+                for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+                {
+                    var loaded = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+                    if (loaded.isLoaded && loaded.path.Replace('\\', '/')
+                        .StartsWith(directory + "/", System.StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                foreach (var file in System.IO.Directory.GetFiles(directory, "*.unity"))
+                {
+                    if (System.IO.File.GetLastWriteTimeUtc(file) < System.DateTime.UtcNow.AddDays(-1))
+                        System.IO.File.Delete(file);
+                }
+            }
+            catch
+            {
+                // Sweeping is housekeeping, never a reason to fail startup.
+            }
         }
 
         public static ToolDispatchResult Open(string body)
