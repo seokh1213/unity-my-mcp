@@ -90,6 +90,7 @@ namespace UnityOpenMcpBridge
         public string createdAt;
         public string updatedAt;
         public string nextRunAt;
+        public int attempts;
     }
 
     public static class BridgeJobs

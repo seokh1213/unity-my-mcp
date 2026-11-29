@@ -48,9 +48,16 @@ namespace UnityOpenMcpBridge.Tests
             StringAssert.Contains("\"truncated\":false", json);
         }
 
+        [BridgeJobHandler("resource-test")]
+        public static BridgeJobStepResult ResourceTestJob(BridgeJobContext context)
+        {
+            return BridgeJobStepResult.Complete("{}", "Resource test");
+        }
+
         [Test]
         public void RecentJobs_ContainsNewlyEnqueuedJob()
         {
+            BridgeJobRegistry.Scan(includeTestAssemblies: true);
             var id = BridgeJobs.Enqueue("resource-test", "{}", "Resource test");
             try
             {

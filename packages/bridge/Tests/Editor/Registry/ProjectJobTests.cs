@@ -48,6 +48,7 @@ namespace UnityOpenMcpBridge.Tests.ProjectSdk
         [Test]
         public void Cancel_PersistsTerminalStateAndIsIdempotent()
         {
+            BridgeJobRegistry.Scan(includeTestAssemblies: true);
             var id = BridgeJobs.Enqueue("test.project-job");
             try
             {

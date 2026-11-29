@@ -10,6 +10,10 @@ namespace UnityOpenMcpBridge
     internal static class BridgeJobStore
     {
         private static readonly object Sync = new();
+        private static DateTime _lastPruneUtc = DateTime.MinValue;
+
+        private const int MaxRetainedRecords = 500;
+        private static readonly TimeSpan TerminalRetention = TimeSpan.FromMinutes(30);
 
         private static string JobsDirectory => Path.Combine(
             BridgeSession.ProjectPath, "Library", "UnityOpenMcp", "Jobs");
@@ -19,6 +23,9 @@ namespace UnityOpenMcpBridge
         {
             if (string.IsNullOrWhiteSpace(kind))
                 throw new ArgumentException("Job kind is required.", nameof(kind));
+            if (!BridgeJobRegistry.TryGet(kind, out _))
+                throw new ArgumentException(
+                    $"No [BridgeJobHandler] is registered for kind '{kind}'.", nameof(kind));
 
             var now = UtcNow();
             var record = new BridgeJobRecord
@@ -40,11 +47,16 @@ namespace UnityOpenMcpBridge
 
         internal static BridgeJobRecord Get(string jobId)
         {
-            if (!IsValidId(jobId)) return null;
+            if (!TryNormalizeId(jobId, out var normalized)) return null;
             lock (Sync)
             {
-                return Read(PathFor(jobId));
+                return Read(PathFor(normalized));
             }
+        }
+
+        internal static bool Exists(string jobId)
+        {
+            return Get(jobId) != null;
         }
 
         internal static List<BridgeJobRecord> List(string status, int maxResults)
@@ -67,17 +79,38 @@ namespace UnityOpenMcpBridge
         internal static BridgeJobRecord NextRunnable()
         {
             var now = DateTime.UtcNow;
-            return List(null, 200)
-                .Where(record => record.status == BridgeJobStatus.Queued
-                    || record.status == BridgeJobStatus.Running)
-                .Where(record => ParseUtc(record.nextRunAt) <= now)
-                .OrderBy(record => record.createdAt, StringComparer.Ordinal)
-                .FirstOrDefault();
+            lock (Sync)
+            {
+                if (!Directory.Exists(JobsDirectory)) return null;
+                BridgeJobRecord best = null;
+                var bestDue = DateTime.MaxValue;
+                // Scan every record and order by due time. Ordering a capped
+                // createdAt window would silently starve queued jobs once the
+                // directory passed the cap.
+                foreach (var path in Directory.GetFiles(JobsDirectory, "*.json"))
+                {
+                    var record = Read(path);
+                    if (record == null) continue;
+                    if (record.status != BridgeJobStatus.Queued
+                        && record.status != BridgeJobStatus.Running) continue;
+                    var due = ParseUtc(record.nextRunAt);
+                    if (due > now) continue;
+                    if (best == null || due < bestDue
+                        || (due == bestDue
+                            && string.CompareOrdinal(record.createdAt, best.createdAt) < 0))
+                    {
+                        best = record;
+                        bestDue = due;
+                    }
+                }
+                return best;
+            }
         }
 
         internal static void MarkRunning(BridgeJobRecord record)
         {
             record.status = BridgeJobStatus.Running;
+            record.attempts++;
             record.message = string.IsNullOrEmpty(record.message)
                 ? "Running"
                 : record.message;
@@ -119,10 +152,10 @@ namespace UnityOpenMcpBridge
 
         internal static void DeleteForTests(string jobId)
         {
-            if (!IsValidId(jobId)) return;
+            if (!TryNormalizeId(jobId, out var normalized)) return;
             lock (Sync)
             {
-                var path = PathFor(jobId);
+                var path = PathFor(normalized);
                 if (File.Exists(path)) File.Delete(path);
             }
         }
@@ -135,8 +168,56 @@ namespace UnityOpenMcpBridge
                 var path = PathFor(record.id);
                 var temporary = path + ".tmp";
                 File.WriteAllText(temporary, JsonUtility.ToJson(record, true));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(temporary, path);
+                // Replace, not delete-then-move: a crash in that window loses
+                // the record entirely and the job silently disappears.
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+                PruneLocked();
+            }
+        }
+
+        // Terminal records have no reader once the caller fetched them, and the
+        // runner re-reads every file on each tick, so keep the directory small.
+        private static void PruneLocked()
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _lastPruneUtc) < TimeSpan.FromSeconds(60)) return;
+            _lastPruneUtc = now;
+
+            var files = Directory.GetFiles(JobsDirectory, "*.json");
+            var terminal = new List<(DateTime updated, string path)>();
+            foreach (var path in files)
+            {
+                var record = Read(path);
+                if (record == null)
+                {
+                    // A half-written file is unrecoverable and would otherwise
+                    // be re-parsed on every tick.
+                    try { File.Delete(path); } catch { }
+                    continue;
+                }
+                if (!IsTerminal(record.status)) continue;
+                var updated = ParseUtc(record.updatedAt);
+                if (now - updated > TerminalRetention)
+                {
+                    try { File.Delete(path); } catch { }
+                    continue;
+                }
+                terminal.Add((updated, path));
+            }
+
+            var remaining = Directory.GetFiles(JobsDirectory, "*.json").Length;
+            if (remaining <= MaxRetainedRecords) return;
+            terminal.Sort((left, right) => left.updated.CompareTo(right.updated));
+            foreach (var entry in terminal)
+            {
+                if (remaining <= MaxRetainedRecords) break;
+                try
+                {
+                    File.Delete(entry.path);
+                    remaining--;
+                }
+                catch { }
             }
         }
 
@@ -157,9 +238,15 @@ namespace UnityOpenMcpBridge
             return Path.Combine(JobsDirectory, jobId + ".json");
         }
 
-        private static bool IsValidId(string jobId)
+        private static bool TryNormalizeId(string jobId, out string normalized)
         {
-            return Guid.TryParseExact(jobId, "N", out _);
+            normalized = null;
+            if (string.IsNullOrWhiteSpace(jobId)) return false;
+            // Both forms are valid GUID text; the store keys on the undashed
+            // form, and callers obtain dashed ids from project-command jobs.
+            if (!Guid.TryParse(jobId.Trim(), out var parsed)) return false;
+            normalized = parsed.ToString("N");
+            return true;
         }
 
         private static bool IsTerminal(string status)

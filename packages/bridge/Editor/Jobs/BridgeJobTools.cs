@@ -11,7 +11,7 @@ namespace UnityOpenMcpBridge
             IsMutating = false,
             ReadOnlyHint = true,
             Gate = GateMode.Off)]
-        [Description("Read one durable Unity Editor job by its 32-character job_id.")]
+        [Description("Read one durable Unity Editor job by its job_id (dashed or 32-character GUID).")]
         public static string Get(string job_id = null)
         {
             if (string.IsNullOrEmpty(job_id))
@@ -48,11 +48,13 @@ namespace UnityOpenMcpBridge
             ReadOnlyHint = false,
             IdempotentHint = true,
             Gate = GateMode.Off)]
-        [Description("Cancel a queued or running durable Unity Editor job.")]
+        [Description("Cancel a queued or running durable Unity Editor job. Unknown ids return job_not_found; cancelled:false means the job was already terminal.")]
         public static string Cancel(string job_id = null)
         {
             if (string.IsNullOrEmpty(job_id))
                 return Error("missing_parameter", "job_id is required.");
+            if (!BridgeJobStore.Exists(job_id))
+                return Error("job_not_found", $"Unknown job: {job_id}");
             var cancelled = BridgeJobStore.Cancel(job_id);
             return "{\"jobId\":" + BridgeJson.EscapeString(job_id)
                 + ",\"cancelled\":" + (cancelled ? "true" : "false") + "}";
