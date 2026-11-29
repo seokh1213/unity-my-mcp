@@ -3,11 +3,18 @@ import { constants as fsConstants } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { checkBridgeCompat, SHARED_VERSION } from "./compat.js";
 
-const BRIDGE_PACKAGE = "com.seokh1213.unity-open-mcp-bridge";
-const VERIFY_PACKAGE = "com.seokh1213.unity-open-mcp-verify";
-const OFFICIAL_PACKAGES = [
+// The package IDs this checkout can be installed under. The fork uses the
+// upstream IDs so a project keeps one identity; the older com.seokh1213 IDs
+// stay recognised so a project migrating from an older checkout still
+// diagnoses. Only ONE family may be declared — two bridges means every tool
+// is defined twice.
+const BRIDGE_PACKAGE_IDS = [
   "com.alexeyperov.unity-open-mcp-bridge",
+  "com.seokh1213.unity-open-mcp-bridge",
+];
+const VERIFY_PACKAGE_IDS = [
   "com.alexeyperov.unity-open-mcp-verify",
+  "com.seokh1213.unity-open-mcp-verify",
 ];
 
 export type DoctorCheckStatus = "pass" | "warn" | "fail";
@@ -72,21 +79,14 @@ export async function buildDoctorReport(options: DoctorOptions) {
   checks.push(checkUnityVersion(unityVersion));
 
   const bridgePackage = await resolvePackageInfo(
-    projectPath, manifest, packageLock, BRIDGE_PACKAGE);
+    projectPath, manifest, packageLock,
+    declaredId(BRIDGE_PACKAGE_IDS, manifest));
   const verifyPackage = await resolvePackageInfo(
-    projectPath, manifest, packageLock, VERIFY_PACKAGE);
+    projectPath, manifest, packageLock,
+    declaredId(VERIFY_PACKAGE_IDS, manifest));
   checks.push(checkRequiredPackage(bridgePackage, "bridge_package"));
   checks.push(checkRequiredPackage(verifyPackage, "verify_package"));
-
-  const officialInstalled = OFFICIAL_PACKAGES.filter(
-    (id) => manifest?.dependencies?.[id] !== undefined);
-  checks.push(officialInstalled.length === 0
-    ? pass("fork_identity", "No official package IDs conflict with the custom packages.")
-    : fail(
-      "fork_identity",
-      `Official package IDs are also installed: ${officialInstalled.join(", ")}.`,
-      "Remove the official bridge/verify dependencies and keep only com.seokh1213 package IDs.",
-    ));
+  checks.push(checkDuplicatePackageFamily(manifest));
 
   checks.push(checkPackageAlignment(bridgePackage, verifyPackage));
   checks.push(checkServerAlignment(bridgePackage));
@@ -118,6 +118,26 @@ export async function buildDoctorReport(options: DoctorOptions) {
       .filter((check) => check.status !== "pass" && check.repair)
       .map((check) => ({ check: check.id, action: check.repair })),
   };
+}
+
+function declaredId(ids: readonly string[], manifest: PackageManifest | null): string {
+  return ids.find((id) => manifest?.dependencies?.[id] !== undefined) ?? ids[0]!;
+}
+
+function checkDuplicatePackageFamily(manifest: PackageManifest | null): DoctorCheck {
+  const duplicated: string[] = [];
+  for (const family of [BRIDGE_PACKAGE_IDS, VERIFY_PACKAGE_IDS]) {
+    const installed = family.filter((id) => manifest?.dependencies?.[id] !== undefined);
+    if (installed.length > 1) duplicated.push(installed.join(" + "));
+  }
+  return duplicated.length === 0
+    ? pass("package_identity", "Exactly one package-ID family is installed.")
+    : fail(
+      "package_identity",
+      `Two package-ID families are installed: ${duplicated.join("; ")}.`,
+      "Keep one family (the upstream com.alexeyperov.* IDs) and remove the other; " +
+        "both define the same tools.",
+    );
 }
 
 async function resolvePackageInfo(
@@ -201,7 +221,7 @@ function checkServerAlignment(bridge: PackageInfo): DoctorCheck {
   const compat = checkBridgeCompat(bridge.resolvedVersion);
   if (!compat.ok) {
     return fail("server_alignment", compat.message,
-      `Use @seokh1213/unity-open-mcp@${bridge.resolvedVersion}.`);
+      `Use the MCP server build that matches bridge ${bridge.resolvedVersion}.`);
   }
   return compat.message
     ? warn("server_alignment", compat.message,

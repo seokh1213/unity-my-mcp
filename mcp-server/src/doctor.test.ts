@@ -80,7 +80,7 @@ test("doctor fails when bridge and verify package versions differ", async () => 
   }
 });
 
-test("doctor detects official-package collisions", async () => {
+test("doctor detects two package-ID families installed at once", async () => {
   const root = await makeProject();
   try {
     const manifestPath = join(root, "Packages/manifest.json");
@@ -99,7 +99,33 @@ test("doctor detects official-package collisions", async () => {
       bridge: { reachable: false },
     });
     assert.ok(report.checks.some((check) =>
-      check.id === "fork_identity" && check.status === "fail"));
+      check.id === "package_identity" && check.status === "fail"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor resolves the upstream package IDs", async () => {
+  const root = await makeProject();
+  try {
+    const manifestPath = join(root, "Packages/manifest.json");
+    await writeFile(manifestPath, JSON.stringify({
+      dependencies: {
+        "com.alexeyperov.unity-open-mcp-bridge":
+          "file:/tmp/unity-open-mcp/packages/bridge",
+        "com.alexeyperov.unity-open-mcp-verify":
+          "file:/tmp/unity-open-mcp/packages/verify",
+      },
+    }));
+    const report = await buildDoctorReport({
+      projectPath: root,
+      port: 23456,
+      bridge: { reachable: false },
+    });
+    assert.equal(report.packages.bridge.id, "com.alexeyperov.unity-open-mcp-bridge");
+    assert.equal(report.packages.verify.id, "com.alexeyperov.unity-open-mcp-verify");
+    assert.ok(report.checks.some((check) =>
+      check.id === "package_identity" && check.status === "pass"));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

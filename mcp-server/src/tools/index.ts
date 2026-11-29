@@ -58,6 +58,7 @@ import { pullEvents } from "./pull-events.js";
 import { readCompileErrors } from "./read-compile-errors.js";
 import { bridgeStatus } from "./bridge-status.js";
 import { doctor } from "./doctor.js";
+import { bridgeJobTools } from "./bridge-jobs.js";
 import { OUTPUT_FILE_TOOLS } from "./output-files.js";
 // M18 Plan 2 / T18.2.2 — manage_tools meta-tool (per-session tool-group
 // visibility). Server-only meta-tool; routes local, always visible regardless
@@ -650,7 +651,9 @@ export const BRIDGE_ADMIN_TOOLS: Tool[] = [
 export const M18_PLAN2_TOOLS: Tool[] = [manageTools];
 
 export const PROJECT_COMMAND_TOOLS: Tool[] = [projectCommands];
-export const JOB_TOOLS: Tool[] = [jobs];
+// `jobs` observes this server's own work; the bridge job tools read and cancel
+// durable jobs the BRIDGE holds (Library-backed, survives a domain reload).
+export const JOB_TOOLS: Tool[] = [jobs, ...bridgeJobTools];
 
 // M16 Plan 1 — Project & Asset Management typed tools. Mutating members run
 // the full gate path with `paths_hint`; read-only members (shader reads,

@@ -171,7 +171,10 @@ export function handleToolGroups(): ReadResourceResult {
 export async function handleDoctorReport(
   deps: ResourceHandlerDeps,
 ): Promise<ReadResourceResult> {
-  const snapshot = deps.pingCache.get();
+  // The cache is empty until the first tool call pings, so a resource read in
+  // a fresh process would report the bridge unreachable while it is running.
+  // Probe once and let pingProbe fill the cache.
+  const snapshot = deps.pingCache.get() ?? (await deps.live.pingProbe(1_500)).body;
   const report = await buildDoctorReport({
     projectPath: deps.projectPath,
     port: deps.port,

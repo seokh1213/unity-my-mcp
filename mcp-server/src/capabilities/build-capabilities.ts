@@ -146,6 +146,11 @@ export const TOOL_CATEGORY_OVERRIDES: Record<string, string> = {
   unity_open_mcp_capabilities: "capability-discovery",
   unity_open_mcp_project_commands: "capability-discovery",
   unity_open_mcp_jobs: "capability-discovery",
+  // Durable Unity-side jobs read/cancel through the bridge; same family as the
+  // server-side observer above.
+  unity_open_mcp_job_get: "capability-discovery",
+  unity_open_mcp_job_list: "capability-discovery",
+  unity_open_mcp_job_cancel: "capability-discovery",
   unity_open_mcp_list_rules: "capability-discovery",
   unity_open_mcp_generate_skill: "capability-discovery",
   // The remaining meta-tools (pull_events, read_compile_errors,

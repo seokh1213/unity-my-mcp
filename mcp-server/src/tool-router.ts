@@ -22,6 +22,7 @@ import { discoverTools, compactDiscoverySchema } from "./capabilities/discovery.
 import { PingCache } from "./ping-cache.js";
 import { resolveProjectPath, validateUnityProjectRoot } from "./project-path.js";
 import { resolvePort, resolveAuthToken } from "./instance-discovery.js";
+import { buildDoctorReport, type DoctorBridgeSignal } from "./doctor.js";
 import { skipsReloadProbe } from "./local-tools.js";
 import { confirmBridgeReleaseTag, resolveLatestVersion, type BridgeTagConfirmation } from "./release-lookup.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -1195,6 +1196,7 @@ export class ToolRouter implements Router {
       // bridge's settle watch here so set_* returns once the game sees the size.
       ["unity_open_mcp_game_view", (l, a) => this.routeGameView(a, l)],
       ["unity_open_mcp_bridge_status", (l, a) => this.routeBridgeStatus(a, l)],
+      ["unity_open_mcp_doctor", (l) => this.routeDoctor(l)],
       ["unity_open_mcp_output_capture", (l, a, id) => this.routeOutputCapture(l, a, id)],
       ["unity_open_mcp_output_list", (_l, a) => this.routeOutputList(a)],
       ["unity_open_mcp_output_read", (_l, a) => this.routeOutputRead(a)],
@@ -3654,6 +3656,36 @@ export class ToolRouter implements Router {
   // in the conversation. The capture target list is the allow-list — an
   // agent cannot persist a mutating tool's response here.
   // ---------------------------------------------------------------------
+
+  // Disk-first installation diagnosis: the bridge signal is only a hint, so a
+  // stopped Editor still gets a full report instead of a bridge error.
+  private async routeDoctor(live: LiveClient): Promise<CallToolResult> {
+    const statusResult = await this.routeBridgeStatus({}, live);
+    const status = parseResultBody(statusResult);
+    const ping = status?.ping;
+    const pingBody = ping && typeof ping === "object"
+      ? ping as Record<string, unknown>
+      : null;
+    const bridge: DoctorBridgeSignal = pingBody
+      ? {
+          reachable: pingBody.reachable === true,
+          connected: typeof pingBody.connected === "boolean" ? pingBody.connected : null,
+          compiling: typeof pingBody.compiling === "boolean" ? pingBody.compiling : null,
+          bridgeVersion: typeof pingBody.bridgeVersion === "string"
+            ? pingBody.bridgeVersion
+            : null,
+          unityVersion: typeof pingBody.unityVersion === "string"
+            ? pingBody.unityVersion
+            : null,
+        }
+      : { reachable: false };
+    const report = await buildDoctorReport({
+      projectPath: this.projectPath,
+      port: resolvePort(this.projectPath),
+      bridge,
+    });
+    return sourceResult(report, "local");
+  }
 
   private async routeOutputCapture(
     live: LiveClient,

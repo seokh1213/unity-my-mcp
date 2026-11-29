@@ -70,10 +70,23 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 resource = getResource?.Invoke(null, new object[] { assetPath });
                 if (resource == null) return Fail("vfx_resource_not_found", out error);
 
+                // Unity 6.6 dropped GetOrCreateGraph and split the work between
+                // the resource's graph property, GetGraph and CreateGraph. Ask
+                // in that order so an already-loaded graph is never recreated.
                 var extensions = ResolveEditor(
                     "UnityEditor.VFX.VisualEffectResourceExtensions");
-                var getGraph = extensions?.GetMethod("GetOrCreateGraph", StaticFlags);
-                graph = getGraph?.Invoke(null, new[] { resource });
+                var getOrCreate = extensions?.GetMethod("GetOrCreateGraph", StaticFlags);
+                if (getOrCreate != null)
+                    graph = getOrCreate.Invoke(null, new object[] { resource });
+                if (graph == null)
+                    graph = resource.GetType().GetProperty("graph", InstanceFlags)
+                        ?.GetValue(resource);
+                if (graph == null)
+                    graph = extensions?.GetMethod("GetGraph", StaticFlags)
+                        ?.Invoke(null, new object[] { resource });
+                if (graph == null)
+                    graph = extensions?.GetMethod("CreateGraph", StaticFlags)
+                        ?.Invoke(null, new object[] { resource });
                 return graph != null || Fail("vfx_graph_not_found", out error);
             }
             catch (Exception exception)
