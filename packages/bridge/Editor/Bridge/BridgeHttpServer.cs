@@ -288,6 +288,11 @@ namespace UnityOpenMcpBridge
 
                 if (TryStartListener(effectiveBind, out var failure))
                 {
+                    // The retry loop resets the request queue, which disposes
+                    // the off-frame drain armed above. Re-arm it on the
+                    // successful attempt or the recovered session keeps a dead
+                    // pump until the next Stop/Start.
+                    BridgeRequestQueue.RestartMainThreadPump();
                     if (attempt > 0)
                     {
                         UnityEngine.Debug.Log(

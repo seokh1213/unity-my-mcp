@@ -90,6 +90,9 @@ namespace UnityOpenMcpBridge
             AssemblyReloadEvents.beforeAssemblyReload -= DisposeMainThreadPump;
             AssemblyReloadEvents.beforeAssemblyReload += DisposeMainThreadPump;
             _mainThreadContext = SynchronizationContext.Current;
+            // Always rebuild here: BridgeHttpServer.Start may have run first and
+            // created a pump before a context was captured.
+            DisposeMainThreadPump();
             RestartMainThreadPump();
             _initialized = true;
         }
