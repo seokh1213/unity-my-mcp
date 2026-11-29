@@ -148,11 +148,15 @@ namespace UnityOpenMcpBridge.TypedTools
                 {
                     try
                     {
+                        // Mark the copy as provably work-free before deleting
+                        // it: if the delete fails, the startup sweep may still
+                        // remove it later. A dirty copy never gets the marker,
+                        // so the sweep can never age it out.
+                        System.IO.File.WriteAllText(parked.Path + CleanMarker, string.Empty);
                         if (parked.Scene.IsValid() && parked.Scene.isLoaded
                             && UnityEngine.SceneManagement.SceneManager.sceneCount > 1)
                             EditorSceneManager.CloseScene(parked.Scene, true);
-                        if (System.IO.File.Exists(parked.Path))
-                            System.IO.File.Delete(parked.Path);
+                        DeleteParkedFile(parked.Path);
                     }
                     catch { /* best effort: the scene is already created */ }
                     continue;
@@ -179,8 +183,9 @@ namespace UnityOpenMcpBridge.TypedTools
             public bool WasDirty;
         }
 
-        // Parked copies are Library state; anything older than a day is left
-        // over from a crash or a test run.
+        // Parked copies are Library state. Only a copy parked while clean is
+        // safe to age out; a dirty one held the only copy of the user's work
+        // (it is what stays behind after a crash), so it is never swept.
         [InitializeOnLoadMethod]
         private static void SweepParkedScenes()
         {
@@ -195,16 +200,28 @@ namespace UnityOpenMcpBridge.TypedTools
                         .StartsWith(directory + "/", System.StringComparison.OrdinalIgnoreCase))
                         return;
                 }
+                var cutoff = System.DateTime.UtcNow.AddDays(-1);
                 foreach (var file in System.IO.Directory.GetFiles(directory, "*.unity"))
                 {
-                    if (System.IO.File.GetLastWriteTimeUtc(file) < System.DateTime.UtcNow.AddDays(-1))
-                        System.IO.File.Delete(file);
+                    if (!System.IO.File.Exists(file + CleanMarker)) continue;
+                    if (System.IO.File.GetLastWriteTimeUtc(file) < cutoff)
+                        DeleteParkedFile(file);
                 }
             }
             catch
             {
                 // Sweeping is housekeeping, never a reason to fail startup.
             }
+        }
+
+        private const string CleanMarker = ".clean";
+
+        // Unity writes a zero-GUID .meta next to the parked scene.
+        private static void DeleteParkedFile(string path)
+        {
+            if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+            if (System.IO.File.Exists(path + ".meta")) System.IO.File.Delete(path + ".meta");
+            if (System.IO.File.Exists(path + CleanMarker)) System.IO.File.Delete(path + CleanMarker);
         }
 
         public static ToolDispatchResult Open(string body)
