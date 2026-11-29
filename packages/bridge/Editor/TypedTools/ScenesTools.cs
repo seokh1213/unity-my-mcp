@@ -54,6 +54,41 @@ namespace UnityOpenMcpBridge.TypedTools
             if (lastSlash > 0)
                 MaterialTools.EnsureFolderRecursive(normalized.Substring(0, lastSlash));
 
+            // Unity 6000.6 refuses an additive NewScene while any loaded scene
+            // has no asset path ("Cannot create a new scene additively with an
+            // untitled scene unsaved") — clean or dirty, and the last scene of
+            // the stack cannot be closed to get out of it. An EditMode test run
+            // starts on exactly such a shell. Save it into Library first: that
+            // gives the scene a path outside the asset database, so its objects
+            // survive, nothing is imported, and the additive create can proceed.
+            if (mode == NewSceneMode.Additive)
+            {
+                for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+                {
+                    var loaded = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+                    if (!loaded.isLoaded || !string.IsNullOrEmpty(loaded.path)) continue;
+
+                    var parked = "Library/UnityOpenMcp/TempScenes/Untitled_"
+                                 + System.DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff") + "_" + i + ".unity";
+                    bool savedToLibrary;
+                    try
+                    {
+                        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(parked));
+                        savedToLibrary = EditorSceneManager.SaveScene(loaded, parked);
+                    }
+                    catch (System.Exception e)
+                    {
+                        return ToolDispatchResult.Fail("create_failed",
+                            $"An untitled scene is open, so Unity refuses an additive create, and parking it at " +
+                            $"'{parked}' failed: {e.Message}. Save or close that scene first.");
+                    }
+                    if (!savedToLibrary)
+                        return ToolDispatchResult.Fail("create_failed",
+                            $"An untitled scene is open, so Unity refuses an additive create, and it could not be " +
+                            $"parked at '{parked}'. Save or close that scene first.");
+                }
+            }
+
             Scene scene;
             try
             {

@@ -83,9 +83,10 @@ namespace UnityOpenMcpBridge.Tests
             // resolution is path-based, not name-based.
             var result = ScenesTools.SetActive($"{{\"path\":\"{scenePath}\"}}");
             Assert.IsTrue(result.Success, result.ErrorMessage);
-            StringAssert.Contains("\"action\":\"set_active\"", result.Output);
-            // The active scene pointer now names our scene.
-            StringAssert.Contains("\"activeScene\":\"PathIdent_SetActive\"", result.Output);
+            // A freshly created scene may already be active (it is the only
+            // opened scene), in which case the call is an honest no-op.
+            StringAssert.Contains("\"resolvedBy\":\"path\"", result.Output);
+            StringAssert.Contains("\"activeScene\":\"" + SceneStem(scenePath) + "\"", result.Output);
         }
 
         [Test]
@@ -94,10 +95,11 @@ namespace UnityOpenMcpBridge.Tests
             // After scene_create, the in-memory name should be synced to the
             // filename stem so name-only set_active resolves.
             var scenePath = CreateAdditiveScene("PathIdent_NameSync", makeDirty: true);
-            var result = ScenesTools.SetActive("{\"name\":\"PathIdent_NameSync\"}");
+            var stem = SceneStem(scenePath);
+            var result = ScenesTools.SetActive("{\"name\":\"" + stem + "\"}");
             Assert.IsTrue(result.Success, result.ErrorMessage);
-            StringAssert.Contains("\"action\":\"set_active\"", result.Output);
-            StringAssert.Contains("\"activeScene\":\"PathIdent_NameSync\"", result.Output);
+            StringAssert.Contains("\"resolvedBy\":\"name\"", result.Output);
+            StringAssert.Contains("\"activeScene\":\"" + stem + "\"", result.Output);
         }
 
         [Test]
@@ -109,7 +111,8 @@ namespace UnityOpenMcpBridge.Tests
             var result = ScenesTools.SetActive(
                 "{\"path\":\"" + scenePath + "\",\"name\":\"__WrongName__\"}");
             Assert.IsTrue(result.Success, result.ErrorMessage);
-            StringAssert.Contains("\"activeScene\":\"PathIdent_Prec\"", result.Output);
+            StringAssert.Contains("\"resolvedBy\":\"path\"", result.Output);
+            StringAssert.Contains("\"activeScene\":\"" + SceneStem(scenePath) + "\"", result.Output);
         }
 
         // ----------------------- identity: save --------------------------
@@ -272,10 +275,12 @@ namespace UnityOpenMcpBridge.Tests
             var scenePath = CreateAdditiveScene("PathIdent_Normalize", makeDirty: false);
             // ResolveOpenedByPath normalizes backslashes → forward slashes and
             // matches case-insensitively. Build a mangled variant of the path.
-            var mangled = scenePath.Replace('/', '\\').ToUpperInvariant();
+            // Escape the separators for JSON: a raw backslash starts an escape
+            // sequence and the parser would eat it before the tool sees it.
+            var mangled = scenePath.Replace("/", "\\\\").ToUpperInvariant();
             var result = ScenesTools.SetActive("{\"path\":\"" + mangled + "\"}");
             Assert.IsTrue(result.Success, result.ErrorMessage);
-            StringAssert.Contains("\"activeScene\":\"PathIdent_Normalize\"", result.Output);
+            StringAssert.Contains("\"activeScene\":\"" + SceneStem(scenePath) + "\"", result.Output);
         }
 
         // ----------------------- resolvedBy telemetry --------------------
@@ -284,7 +289,7 @@ namespace UnityOpenMcpBridge.Tests
         public void SetActive_ByName_ReportsResolvedByName()
         {
             var scenePath = CreateAdditiveScene("PathIdent_ResolvedByName", makeDirty: false);
-            var result = ScenesTools.SetActive("{\"name\":\"PathIdent_ResolvedByName\"}");
+            var result = ScenesTools.SetActive("{\"name\":\"" + SceneStem(scenePath) + "\"}");
             Assert.IsTrue(result.Success, result.ErrorMessage);
             StringAssert.Contains("\"resolvedBy\":\"name\"", result.Output);
         }
@@ -319,10 +324,21 @@ namespace UnityOpenMcpBridge.Tests
                 var setActive = ScenesTools.SetActive($"{{\"path\":\"{scenePath}\"}}");
                 Assert.IsTrue(setActive.Success, setActive.ErrorMessage);
                 var go = new GameObject("__MCPTest_DirtyMarker_" + stem);
+                // Unity 6.6 refreshes Scene.isDirty at the end of the frame, so an
+                // EditMode test that never yields still reads false right after the
+                // GameObject lands. Mark the scene the same way the editor will.
+                EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetSceneByPath(scenePath));
                 Assert.IsTrue(EditorSceneManager.GetSceneByPath(scenePath).isDirty,
                     "expected scene to be dirty after adding a GameObject");
             }
             return scenePath;
+        }
+
+        // The file name carries a GUID suffix so parallel runs never collide; the
+        // in-memory scene name is the whole stem, GUID included.
+        private static string SceneStem(string scenePath)
+        {
+            return System.IO.Path.GetFileNameWithoutExtension(scenePath);
         }
 
         private static List<string> CaptureOpenedPaths()
