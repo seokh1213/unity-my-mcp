@@ -115,8 +115,9 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             Lifecycle = LifecyclePolicy.EditorSettle,
             Group = "shadergraph")]
         [System.ComponentModel.Description(
-            "Patch serialized fields on one Shader Graph node. properties_json " +
-            "is a partial Unity Editor JSON object using serialized field names.")]
+            "Patch public writable properties on one Shader Graph node. " +
+            "properties_json is a partial JSON object keyed by property name; " +
+            "keys that match nothing are returned in ignoredProperties.")]
         public static string NodeSetProperty(
             string asset_path = null,
             string node_id = null,
@@ -129,11 +130,15 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             if (string.IsNullOrWhiteSpace(properties_json)) return Missing("properties_json");
 
             if (!ShaderGraphEditApi.TrySetNodeProperties(
-                asset_path, node_id, properties_json, out var error))
+                asset_path, node_id, properties_json, out var error, out var ignoredProperties))
                 return Failure(error, $"Could not patch node '{node_id}'.");
+            var ignoredJson = "["
+                + string.Join(",", ignoredProperties.ConvertAll(ShaderGraphJson.Esc))
+                + "]";
             return ShaderGraphJson.Ok(
                 "\"nodeProperty\":{\"applied\":true,\"nodeId\":"
-                + ShaderGraphJson.Esc(node_id) + "}");
+                + ShaderGraphJson.Esc(node_id)
+                + ",\"ignoredProperties\":" + ignoredJson + "}");
         }
 
         private static string Validate(string assetPath, string[] pathsHint)
@@ -142,10 +147,18 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
                 return ShaderGraphJson.Error("paths_hint_required",
                     "This Shader Graph mutation requires paths_hint with the graph asset path.");
             if (string.IsNullOrEmpty(assetPath)) return Missing("asset_path");
-            if (!assetPath.EndsWith(".shadergraph")
-                && !assetPath.EndsWith(".shadersubgraph"))
+            var extension = assetPath.EndsWith(".shadergraph")
+                ? ".shadergraph"
+                : assetPath.EndsWith(".shadersubgraph") ? ".shadersubgraph" : null;
+            if (extension == null)
                 return ShaderGraphJson.Error("invalid_parameter",
                     "asset_path must end with .shadergraph or .shadersubgraph.");
+            if (!ObjectRefs.AssetWritePath.TryNormalize(
+                    assetPath, extension, out var normalized, out var pathError))
+                return ShaderGraphJson.Error("invalid_paths", pathError);
+            if (!ObjectRefs.AssetWritePath.ScopeCovers(pathsHint, normalized))
+                return ShaderGraphJson.Error("paths_hint_mismatch",
+                    $"paths_hint must cover the mutated asset '{normalized}'.");
             return null;
         }
 

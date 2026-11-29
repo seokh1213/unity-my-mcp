@@ -17,6 +17,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
         internal static bool TryRemoveNode(
             string assetPath, string nodeId, out string error)
         {
+            if (!RefuseIfWindowDirty(assetPath, out error)) return false;
             if (!TryLoad(assetPath, out var graph, out var node, nodeId, out error))
                 return false;
             try
@@ -39,6 +40,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             out string error, out int removedCount)
         {
             removedCount = 0;
+            if (!RefuseIfWindowDirty(assetPath, out error)) return false;
             if (!ShaderGraphApi.TryLoadGraphData(assetPath, out var graph, out error))
                 return false;
             try
@@ -72,6 +74,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
         {
             newNodeId = null;
             slotsJson = "[]";
+            if (!RefuseIfWindowDirty(assetPath, out error)) return false;
             if (!TryLoad(assetPath, out var graph, out var source, nodeId, out error))
                 return false;
             try
@@ -104,14 +107,26 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
         }
 
         internal static bool TrySetNodeProperties(
-            string assetPath, string nodeId, string propertiesJson, out string error)
+            string assetPath, string nodeId, string propertiesJson, out string error,
+            out System.Collections.Generic.List<string> ignoredProperties)
         {
+            ignoredProperties = new System.Collections.Generic.List<string>();
+            if (!RefuseIfWindowDirty(assetPath, out error)) return false;
             if (!TryLoad(assetPath, out var graph, out var node, nodeId, out error))
                 return false;
             try
             {
-                ShaderGraphApi.ApplyPropertyPatches(
-                    node, propertiesJson, new System.Collections.Generic.List<string>());
+                // Only public CLR properties are patchable, so a key that names
+                // a serialized field would otherwise change nothing yet report
+                // success.
+                var applied = ShaderGraphApi.ApplyPropertyPatches(
+                    node, propertiesJson, ignoredProperties);
+                if (applied == 0)
+                {
+                    error = "node_property_not_found";
+                    return false;
+                }
+                ShaderGraphApi.ValidateGraph(graph);
                 return Save(assetPath, graph, out error);
             }
             catch (Exception exception)
@@ -207,6 +222,19 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             {
                 return Fail("subgraph_create_failed", exception, out error);
             }
+        }
+
+        private static bool RefuseIfWindowDirty(string assetPath, out string error)
+        {
+            // Every edit reloads the graph from disk and overwrites the file, so
+            // an open window with unsaved work would silently lose it.
+            if (ShaderGraphApi.HasUnsavedWindow(assetPath))
+            {
+                error = "graph_has_unsaved_changes";
+                return false;
+            }
+            error = null;
+            return true;
         }
 
         private static bool TryLoad(

@@ -370,6 +370,13 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             return true;
         }
 
+        internal static bool HasUnsavedWindow(string assetPath)
+        {
+            foreach (var w in OpenWindows(assetPath))
+                if (w.hasUnsavedChanges) return true;
+            return false;
+        }
+
         // An edit writes the file under an open window. A window with unsaved
         // changes would lose them (or ask about them), so the edit is refused.
         private static bool RefuseUnsavedWindow(string assetPath, out string error)
@@ -761,19 +768,28 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
 
         // Patch public writable node properties of simple types (number, bool,
         // string, enum). Keys that name no such property are reported back.
-        internal static void ApplyPropertyPatches(object node, string propertiesJson, List<string> ignored)
+        internal static int ApplyPropertyPatches(object node, string propertiesJson, List<string> ignored)
         {
+            var applied = 0;
             foreach (var kv in ParseJsonObject(propertiesJson))
             {
                 var prop = node.GetType().GetProperty(kv.Key, BindingFlags.Public | BindingFlags.Instance);
                 object value = null;
                 if (prop != null && prop.CanWrite && TryConvert(kv.Value, prop.PropertyType, out value))
                 {
-                    try { prop.SetValue(node, value); continue; }
+                    try { prop.SetValue(node, value); applied++; continue; }
                     catch { /* reported below */ }
                 }
                 ignored.Add(kv.Key);
             }
+            return applied;
+        }
+
+        // Drive the package's own consistency pass after a structural edit, so
+        // slots and edges are rebuilt before the file is written.
+        internal static void ValidateGraph(object graph)
+        {
+            try { Call(graph, "ValidateGraph"); } catch { /* package-specific */ }
         }
 
         private static bool TryConvert(string raw, Type type, out object value)
