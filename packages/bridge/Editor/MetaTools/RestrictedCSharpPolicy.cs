@@ -83,11 +83,13 @@ namespace UnityOpenMcpBridge.MetaTools
                 return Refuse("restricted_syntax_denied",
                     "Null-conditional member access is not allowed.",
                     out errorCode, out message);
-            // A cast or parenthesized callee followed by "(" is a delegate
+            // A generic delegate cast followed by "(" is an indirect
             // invocation, e.g. ((Func<string,string>)IO.File.ReadAllText)(...).
-            // It defeats the name-only allow-list, so reject the shape even
-            // when Roslyn is unavailable for the tree walk below.
-            if (Regex.IsMatch(masked, @"\)\s*\("))
+            // The tree walk below rejects every callee that is not a plain
+            // name; this text shape is the fallback when Roslyn is unavailable.
+            // A plain cast with a parenthesized operand — (int)(Q.Count()) —
+            // is a legitimate read-only expression and must not match.
+            if (Regex.IsMatch(masked, @">\s*\)\s*\("))
                 return Refuse("restricted_syntax_denied",
                     "Indirect invocation of a delegate is not allowed.",
                     out errorCode, out message);
@@ -151,8 +153,18 @@ namespace UnityOpenMcpBridge.MetaTools
             object root;
             try
             {
-                root = tree.GetType().GetMethod("GetRoot", Type.EmptyTypes)
-                    ?.Invoke(tree, null);
+                // CSharpSyntaxTree.GetRoot has one optional CancellationToken
+                // parameter, so GetRoot(Type.EmptyTypes) returns null and the
+                // walk silently never ran. Try both shapes.
+                var type = tree.GetType();
+                var getRoot = type.GetMethod("GetRoot", Type.EmptyTypes)
+                    ?? type.GetMethod(
+                        "GetRoot", new[] { typeof(System.Threading.CancellationToken) });
+                if (getRoot == null) return true;
+                root = getRoot.GetParameters().Length == 0
+                    ? getRoot.Invoke(tree, null)
+                    : getRoot.Invoke(
+                        tree, new object[] { System.Threading.CancellationToken.None });
             }
             catch
             {
@@ -166,10 +178,6 @@ namespace UnityOpenMcpBridge.MetaTools
             {
                 var node = pending.Pop();
                 var kind = node.GetType().Name;
-                if (kind == "CastExpressionSyntax")
-                    return Refuse("restricted_syntax_denied",
-                        "Cast expressions are not allowed.", out errorCode, out message);
-
                 if (kind == "InvocationExpressionSyntax")
                 {
                     var callee = node.GetType().GetProperty("Expression")?.GetValue(node);
