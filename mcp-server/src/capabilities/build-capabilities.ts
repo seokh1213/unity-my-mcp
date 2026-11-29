@@ -118,6 +118,15 @@ export const TOOL_CATEGORY_OVERRIDES: Record<string, string> = {
   // rule runner). The split is deliberate and surfaces in lifecycle too
   // (compile_check carries the editor_instance_locked note).
   unity_open_mcp_compile_check: "diagnostics",
+  // doctor is an always-visible operator diagnostic (group=null) that reports
+  // installation, package, and live-bridge health from disk first.
+  unity_open_mcp_doctor: "diagnostics",
+  // File-backed output tools are always-visible operator surfaces that
+  // persist large tool results under Library/ instead of the transcript.
+  unity_open_mcp_output_capture: "diagnostics",
+  unity_open_mcp_output_list: "diagnostics",
+  unity_open_mcp_output_read: "diagnostics",
+  unity_open_mcp_output_delete: "diagnostics",
   // dependencies + reimport_package are grouped (gate-and-verify /
   // typed-editor) but previously had NO entry in the hand-maintained
   // TOOL_CATEGORY record, silently falling through to "other". The

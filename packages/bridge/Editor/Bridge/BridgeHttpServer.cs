@@ -109,6 +109,10 @@ namespace UnityOpenMcpBridge
 
             BridgeToolRegistry.Scan();
             BridgeResourceRegistry.Scan();
+            // Project-defined prompts ([BridgePrompt] on a [BridgePromptType]
+            // class) are served from the same listener as the tools, so the
+            // registry is scanned alongside them.
+            BridgePromptRegistry.Scan();
 
             // Force ReserializeAssetsTool's main-thread cache (project root /
             // Assets path, derived from the main-thread-only
@@ -589,6 +593,22 @@ namespace UnityOpenMcpBridge
                             BridgeHttpResponse.SendJsonError(context, 405, "method_not_allowed", "GET required for resource endpoints");
                         }
                         break;
+                    case "/prompts":
+                        // Project-defined prompts ([BridgePrompt]) — the MCP
+                        // server merges this list into its prompt surface, so a
+                        // project can ship its own recipes without touching the
+                        // server. Read-only, gate-free.
+                        if (context.Request.HttpMethod == "GET")
+                        {
+                            activity.Kind = BridgeActivityKind.ResourceRequest;
+                            BridgePromptHttp.SendList(context);
+                        }
+                        else
+                        {
+                            BridgeHttpResponse.SendJsonError(context, 405,
+                                "method_not_allowed", "GET required for /prompts");
+                        }
+                        break;
                     case "/tools":
                         // M18 Plan 2 / T18.2.3 — compiled-state capability
                         // endpoint. Returns the set of tool names the bridge
@@ -649,6 +669,23 @@ namespace UnityOpenMcpBridge
                             {
                                 activity.Kind = BridgeActivityKind.ResourceRequest;
                                 BridgeHttpResponse.SendJsonError(context, 405, "method_not_allowed", "GET required for resource endpoints");
+                            }
+                        }
+                        else if (path.StartsWith("/prompts/"))
+                        {
+                            // A prompt renders on the main thread (it reads the
+                            // live Editor), and its body carries the prompt's
+                            // arguments as one JSON object.
+                            if (context.Request.HttpMethod == "POST")
+                            {
+                                var promptName = path.Substring("/prompts/".Length);
+                                activity.Kind = BridgeActivityKind.ResourceRequest;
+                                BridgePromptHttp.Dispatch(context, promptName);
+                            }
+                            else
+                            {
+                                BridgeHttpResponse.SendJsonError(context, 405,
+                                    "method_not_allowed", "POST required for prompt endpoints");
                             }
                         }
                         else
@@ -1581,6 +1618,7 @@ namespace UnityOpenMcpBridge
             {
                 ProjectCommandInvocation.ToolName => ProjectCommandInvocation.Execute(body),
                 "unity_open_mcp_execute_csharp" => ExecuteCSharpTool.Execute(body),
+                "unity_open_mcp_csharp_query" => RestrictedCSharpTool.Execute(body),
                 "unity_open_mcp_invoke_method" => InvokeMethodTool.Execute(body),
                 "unity_open_mcp_execute_menu" => ExecuteMenuTool.Execute(body),
                 // M27 Plan 4 — live batch_execute. Re-enters DispatchTool for
@@ -1937,6 +1975,10 @@ namespace UnityOpenMcpBridge
                 sb.Append("\"route\":").Append(BridgeJson.EscapeString(r.Route)).Append(',');
                 sb.Append("\"mimeType\":").Append(BridgeJson.EscapeString(r.MimeType)).Append(',');
                 sb.Append("\"description\":").Append(r.Description != null ? BridgeJson.EscapeString(r.Description) : "null");
+                // The MCP-side resource URI the client subscribes to. The route
+                // is already a URI (unity-open-mcp://<area>/<name>), so the same
+                // string serves as both the dispatch route and the public URI.
+                sb.Append(',').Append("\"uri\":").Append(BridgeJson.EscapeString(r.Route));
                 sb.Append('}');
             }
             sb.Append(']');
@@ -2012,6 +2054,20 @@ namespace UnityOpenMcpBridge
                     sb.Append(BridgeJson.EscapeString(toolList[i]));
                 }
                 sb.Append("]}");
+            }
+            sb.Append(']');
+
+            // Full tool definitions for the MCP server's dynamic tool surface: a
+            // project-defined [BridgeTool] has no server-side entry, so the
+            // server lists the tools from here (BridgeCatalogJson builds the
+            // JSON-schema shape from the C# signature).
+            sb.Append(",\"definitions\":[");
+            var definitions = new List<BridgeToolEntry>(BridgeToolRegistry.All());
+            definitions.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+            for (int i = 0; i < definitions.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(BridgeCatalogJson.ToolDefinition(definitions[i]));
             }
             sb.Append(']');
 

@@ -124,7 +124,16 @@ namespace UnityOpenMcpBridge.TypedTools
 
         public override bool Equals(object obj) => Equals(obj as TargetContainer);
 
-        public override int GetHashCode() => Scene.handle * 2 + (int)Kind;
+        public override int GetHashCode()
+        {
+#if UNITY_6000_5_OR_NEWER
+            // Unity 6.5 replaced the int Scene.handle with a SceneHandle struct
+            // whose implicit int conversion is obsolete (a compile error).
+            return (int)Scene.handle.GetRawData() * 2 + (int)Kind;
+#else
+            return Scene.handle * 2 + (int)Kind;
+#endif
+        }
     }
 
     /// <summary>

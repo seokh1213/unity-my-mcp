@@ -33,6 +33,7 @@ namespace UnityOpenMcpBridge
         {
             ProjectCommandInvocation.ToolName,
             "unity_open_mcp_execute_csharp",
+            "unity_open_mcp_csharp_query",
             "unity_open_mcp_invoke_method",
             "unity_open_mcp_execute_menu",
             // M27 Plan 4 — live batch_execute meta-tool. Runs many nested typed
@@ -391,7 +392,23 @@ namespace UnityOpenMcpBridge
             // get_time reads TimeManager (in-memory Time values); get_render_
             // pipeline probes GraphicsSettings. Neither writes a project asset.
             "unity_open_mcp_settings_get_time",
-            "unity_open_mcp_settings_get_render_pipeline"
+            "unity_open_mcp_settings_get_render_pipeline",
+            // Restricted Roslyn expressions operate on immutable snapshots
+            // exposed by RestrictedCSharpQueryContext. They cannot receive
+            // live Unity objects or call arbitrary Unity/.NET APIs.
+            "unity_open_mcp_csharp_query",
+            // Input simulation/record/replay changes PlayMode state and writes
+            // bounded traces under Library only. The asset gate has no relevant
+            // project path to validate, so all runtime members route directly.
+            "unity_open_mcp_inputsystem_input_send",
+            "unity_open_mcp_inputsystem_sequence_play",
+            "unity_open_mcp_inputsystem_sequence_cancel",
+            "unity_open_mcp_inputsystem_runtime_status",
+            "unity_open_mcp_inputsystem_record_start",
+            "unity_open_mcp_inputsystem_record_stop",
+            "unity_open_mcp_inputsystem_recordings_list",
+            "unity_open_mcp_inputsystem_replay",
+            "unity_open_mcp_inputsystem_replay_stop"
         };
 
         // Gate-free direct-response tools that still rewrite Editor state an

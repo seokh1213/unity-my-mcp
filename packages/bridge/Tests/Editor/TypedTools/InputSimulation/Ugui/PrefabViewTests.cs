@@ -238,7 +238,7 @@ namespace UnityOpenMcpBridge.Tests.Extensions.InputSimulation
             if (built != null)
                 foreach (var go in built)
                     Assert.IsTrue(go == null, "an object of the preview scene survived the capture");
-            if (preview.handle != 0) Assert.IsFalse(preview.IsValid(), "the preview scene handle is no longer valid");
+            if (SceneHandleRaw(preview) != 0) Assert.IsFalse(preview.IsValid(), "the preview scene handle is no longer valid");
             foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
                 Assert.IsFalse(go.name == "Prefab View Camera" || go.name == "Canvas (Prefab View)" || go.name == "Prefab View",
                     "leaked helper: " + go.name);
@@ -316,6 +316,18 @@ namespace UnityOpenMcpBridge.Tests.Extensions.InputSimulation
             var parent = Path.GetDirectoryName(path).Replace('\\', '/');
             EnsureFolder(parent);
             AssetDatabase.CreateFolder(parent, Path.GetFileName(path));
+        }
+
+        // Unity 6.5 replaced the int Scene.handle with a SceneHandle struct whose
+        // implicit conversions are obsolete (compile errors), so read the raw
+        // handle behind a version gate.
+        private static ulong SceneHandleRaw(UnityEngine.SceneManagement.Scene scene)
+        {
+#if UNITY_6000_5_OR_NEWER
+            return scene.handle.GetRawData();
+#else
+            return (ulong)scene.handle;
+#endif
         }
     }
 }

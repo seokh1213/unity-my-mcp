@@ -127,10 +127,9 @@ namespace UnityOpenMcpBridge.TypedTools
             if (string.IsNullOrWhiteSpace(prefabAssetPath))
                 return ToolDispatchResult.Fail("missing_parameter", "'prefab_asset_path' is required.");
 
-            var normalized = prefabAssetPath.Replace('\\', '/').Trim('/');
-            if (!normalized.StartsWith("Assets/") || !normalized.EndsWith(".prefab"))
-                return ToolDispatchResult.Fail("invalid_paths",
-                    $"prefab_asset_path must start with 'Assets/' and end with '.prefab': '{normalized}'.");
+            if (!ObjectReferenceResolver.TryNormalizeAssetPath(
+                    prefabAssetPath, ".prefab", out var normalized, out var pathError))
+                return ToolDispatchResult.Fail("invalid_paths", pathError);
 
             var instanceId = JsonBody.GetLongFlexible(body, "instance_id", 0);
             var path = JsonBody.GetString(body, "path");

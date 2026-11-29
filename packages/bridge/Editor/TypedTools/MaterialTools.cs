@@ -26,13 +26,9 @@ namespace UnityOpenMcpBridge.TypedTools
                 return ToolDispatchResult.Fail("missing_parameter",
                     "'asset_path' is required and must start with 'Assets/' and end with '.mat'.");
 
-            var normalized = assetPath.Replace('\\', '/').Trim('/');
-            if (!normalized.StartsWith("Assets/"))
-                return ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must start with 'Assets/': '{normalized}'.");
-            if (!normalized.EndsWith(".mat"))
-                return ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must end with '.mat': '{normalized}'.");
+            if (!ObjectReferenceResolver.TryNormalizeAssetPath(
+                    assetPath, ".mat", out var normalized, out var pathError))
+                return ToolDispatchResult.Fail("invalid_paths", pathError);
 
             // B10 — refuse to clobber an existing asset. Unity's
             // AssetDatabase.CreateAsset DELETES whatever is already at the path

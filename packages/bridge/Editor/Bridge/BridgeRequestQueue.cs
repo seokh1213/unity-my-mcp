@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using UnityEditor;
 using UnityEngine;
 
@@ -72,12 +73,42 @@ namespace UnityOpenMcpBridge
         private static int _rrCursor = 0;
         private static bool _initialized = false;
 
+        // Off-frame drain. EditorApplication.update is the normal pump, but the
+        // Editor stops ticking it while a recompile/reload is in flight and
+        // while it is unfocused in some setups; a queued worker thread then
+        // waits with nothing driving the queue. The timer checks for pending
+        // work off the main thread and posts a single coalesced drain to the
+        // captured SynchronizationContext, so dispatch resumes without a frame.
+        private static BridgeMainThreadPump _mainThreadPump;
+
         [InitializeOnLoadMethod]
         private static void Initialize()
         {
             EditorApplication.update -= ProcessQueue;
             EditorApplication.update += ProcessQueue;
+            AssemblyReloadEvents.beforeAssemblyReload -= DisposeMainThreadPump;
+            AssemblyReloadEvents.beforeAssemblyReload += DisposeMainThreadPump;
+            _mainThreadPump?.Dispose();
+            _mainThreadPump = new BridgeMainThreadPump(
+                HasPendingRequests,
+                ProcessQueue,
+                SynchronizationContext.Current);
+            _mainThreadPump.Start();
             _initialized = true;
+        }
+
+        private static bool HasPendingRequests()
+        {
+            lock (_agentQueues)
+            {
+                return _agentOrder.Count > 0;
+            }
+        }
+
+        private static void DisposeMainThreadPump()
+        {
+            _mainThreadPump?.Dispose();
+            _mainThreadPump = null;
         }
 
         /// Number of distinct agents with pending (undispatched) requests.

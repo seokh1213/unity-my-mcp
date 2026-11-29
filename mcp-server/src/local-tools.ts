@@ -15,6 +15,11 @@ export const LOCAL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "unity_open_mcp_restart_editor",
   "unity_open_mcp_resource_pressure",
   "unity_open_mcp_read_compile_errors",
+  "unity_open_mcp_output_capture",
+  "unity_open_mcp_output_list",
+  "unity_open_mcp_output_read",
+  "unity_open_mcp_output_delete",
+  "unity_open_mcp_doctor",
   "unity_open_mcp_jobs",
   "unity_senses_pull_events",
   // The playtest session log lives in the server; it reads the bridge only

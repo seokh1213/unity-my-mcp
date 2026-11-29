@@ -171,7 +171,14 @@ namespace UnityOpenMcpBridge.Extensions.InputSimulation
         internal static int CompareHierarchy(Transform a, Transform b)
         {
             if (a == b) return 0;
+#if UNITY_6000_5_OR_NEWER
+            // Unity 6.5 turned Scene.handle into a SceneHandle struct whose
+            // implicit int conversion is obsolete (a compile error).
+            int sa = (int)a.gameObject.scene.handle.GetRawData();
+            int sb = (int)b.gameObject.scene.handle.GetRawData();
+#else
             int sa = a.gameObject.scene.handle, sb = b.gameObject.scene.handle;
+#endif
             if (sa != sb)
             {
                 int ia = SceneOrder(a.gameObject.scene), ib = SceneOrder(b.gameObject.scene);

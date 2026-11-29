@@ -588,16 +588,9 @@ namespace UnityOpenMcpBridge.TypedTools
                 return ToolDispatchResult.Fail("missing_parameter",
                     "'asset_path' is required and must start with 'Assets/' and end with '.asset'.");
 
-            var normalized = assetPath.Replace('\\', '/').Trim('/');
-            if (!normalized.StartsWith("Assets/"))
-                return ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must start with 'Assets/': '{normalized}'.");
-            if (!normalized.EndsWith(".asset", StringComparison.OrdinalIgnoreCase))
-                return ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must end with '.asset': '{normalized}'.");
-            if (normalized.Contains(".."))
-                return ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must not contain '..': '{normalized}'.");
+            if (!ObjectReferenceResolver.TryNormalizeAssetPath(
+                    assetPath, ".asset", out var normalized, out var pathError))
+                return ToolDispatchResult.Fail("invalid_paths", pathError);
 
             var assemblyName = JsonBody.GetString(body, "assembly_name");
             var type = ResolveType(typeName, assemblyName);

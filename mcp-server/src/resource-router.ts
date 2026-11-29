@@ -4,6 +4,9 @@ import type { ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import type { LiveClient } from "./live-client.js";
 import type { PingCache } from "./ping-cache.js";
 import { TOOL_GROUPS, DEFAULT_ENABLED_GROUPS } from "./capabilities/tool-groups.js";
+import { findResourceRoute } from "./bridge-catalog.js";
+import { buildDoctorReport } from "./doctor.js";
+import { ALL_PROMPTS } from "./prompts/index.js";
 
 const DEFAULT_BASELINE_PATH = "CI/unity-open-mcp-baseline.json";
 
@@ -165,6 +168,35 @@ export function handleToolGroups(): ReadResourceResult {
   });
 }
 
+export async function handleDoctorReport(
+  deps: ResourceHandlerDeps,
+): Promise<ReadResourceResult> {
+  const snapshot = deps.pingCache.get();
+  const report = await buildDoctorReport({
+    projectPath: deps.projectPath,
+    port: deps.port,
+    bridge: snapshot
+      ? {
+          reachable: true,
+          connected: snapshot.connected,
+          compiling: snapshot.compiling,
+          bridgeVersion: snapshot.bridgeVersion,
+          unityVersion: snapshot.unityVersion,
+        }
+      : { reachable: false },
+  });
+  return toTextResource("unity-open-mcp://diagnostics/doctor", report);
+}
+
+export function handleRecipes(): ReadResourceResult {
+  return toTextResource("unity-open-mcp://recipes", {
+    status: "ok",
+    recipes: ALL_PROMPTS,
+    usageHint:
+      "Call prompts/get with one recipe name and its arguments to render the workflow.",
+  });
+}
+
 export class ResourceRouter {
   private deps: ResourceHandlerDeps;
 
@@ -182,12 +214,48 @@ export class ResourceRouter {
         return handleBridgeStatus(this.deps);
       case "unity-open-mcp://tool-groups":
         return handleToolGroups();
+      case "unity-open-mcp://diagnostics/doctor":
+        return handleDoctorReport(this.deps);
+      case "unity-open-mcp://recipes":
+        return handleRecipes();
       default:
-        return toTextResource(uri, {
-          status: "no_data",
-          error: `Unknown resource URI: ${uri}`,
-        });
+        return this.readBridgeResource(uri);
     }
+  }
+
+  // Project-defined resources are declared in the Unity project and served by
+  // the bridge; the server resolves the URI to a bridge route on demand so a
+  // resource added after startup shows up without a restart.
+  private async readBridgeResource(uri: string): Promise<ReadResourceResult> {
+    let definitions;
+    try {
+      definitions = await this.deps.live.listBridgeResources();
+    } catch {
+      definitions = null;
+    }
+    const route = findResourceRoute(uri, definitions ?? []);
+    if (!route) {
+      return toTextResource(uri, {
+        status: "no_data",
+        error: `Unknown resource URI: ${uri}`,
+      });
+    }
+
+    const result = await this.deps.live.readBridgeResource(route);
+    if (!result) {
+      return toTextResource(uri, {
+        status: "no_data",
+        error: `Bridge resource unavailable: ${uri}`,
+      });
+    }
+
+    return {
+      contents: [{
+        uri,
+        mimeType: result.mimeType ?? "text/plain",
+        text: result.text,
+      }],
+    };
   }
 }
 

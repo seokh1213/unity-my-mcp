@@ -18,9 +18,18 @@ import {
   CallToolRequestSchema,
   ListResourcesRequestSchema,
   ReadResourceRequestSchema,
+  ListPromptsRequestSchema,
+  GetPromptRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { ALL_TOOLS } from "./tools/index.js";
 import { ALL_RESOURCES } from "./resources/index.js";
+import {
+  mergeBridgePrompts,
+  mergeBridgeResources,
+  mergeBridgeTools,
+} from "./bridge-catalog.js";
+import { ALL_PROMPTS, getBuiltinPrompt } from "./prompts/index.js";
+import { GROUP_IDS } from "./capabilities/tool-groups.js";
 import { LiveClient } from "./live-client.js";
 import { BatchSpawn } from "./batch-spawn.js";
 import { installBatchChildSupervision } from "./child-supervision.js";
@@ -29,6 +38,7 @@ import { PingCache } from "./ping-cache.js";
 import { ResourceRouter } from "./resource-router.js";
 import { withSchemaDefaults, missingRequiredArgs } from "./schema-defaults.js";
 import { makeErrorResult } from "./results.js";
+import { attachStructuredContent } from "./structured-output.js";
 import { resolvePort, resolveAuthToken } from "./instance-discovery.js";
 import {
   PORT_ENV_VAR,
@@ -128,7 +138,11 @@ export function createServer(
   const server = new Server(
     { name: "unity-open-mcp", version: PACKAGE_VERSION },
     {
-      capabilities: { tools: { listChanged: true }, resources: {} },
+      capabilities: {
+        tools: { listChanged: true },
+        resources: { listChanged: true },
+        prompts: { listChanged: true },
+      },
       // M22 Plan 1 / T22.1.5 — rich server instructions surfaced via the MCP
       // `initialize` response. Clients may inject this into the system prompt;
       // it covers payload sizing + paging, Unity-API verification workflow,
@@ -191,9 +205,22 @@ export function createServer(
   // the two default-on groups (core + gate-and-verify) plus always-visible
   // meta-tools. Activating a group via manage_tools adds its tools to
   // subsequent ListTools responses.
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: filterVisibleTools(ALL_TOOLS, sessionState),
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    // Project-defined tools (`[BridgeToolType]` classes shipped inside the
+    // user's project) arrive in the bridge inventory definitions. They are
+    // merged after the built-in surface so a project cannot shadow a core
+    // tool name; unknown groups are treated as visible because the project
+    // declared them with no group at all.
+    const catalog = await liveClient.listBridgeTools();
+    const knownGroups = GROUP_IDS;
+    return {
+      tools: mergeBridgeTools(
+        filterVisibleTools(ALL_TOOLS, sessionState),
+        catalog?.definitions ?? [],
+        (group) => !knownGroups.has(group) || sessionState.isGroupActive(group),
+      ),
+    };
+  });
 
   server.setRequestHandler(
     CallToolRequestSchema,
@@ -241,7 +268,8 @@ export function createServer(
       const identity: RequestIdentity = { agent: routing.agentId, port: routing.portOverride };
       // No port override → default router (the common single-bridge case).
       if (routing.portOverride === undefined) {
-        return router.route(name, routedArgs, identity);
+        const result = await router.route(name, routedArgs, identity);
+        return attachStructuredContent(tool, result);
       }
       // Port override → a transient LiveClient bound to the Editor whose
       // instance lock claims the override port (see forPortOverride). It
@@ -249,17 +277,51 @@ export function createServer(
       // agent id travels as X-Agent-Id so the target bridge's fair queue can
       // schedule it.
       const overrideLive = LiveClient.forPortOverride(routing.portOverride, projectPath, routing.agentId);
-      return router.routeOverride(name, routedArgs, overrideLive, identity);
+      const result = await router.routeOverride(name, routedArgs, overrideLive, identity);
+      return attachStructuredContent(tool, result);
     },
   );
 
-  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-    resources: ALL_RESOURCES,
-  }));
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    const resources = await liveClient.listBridgeResources();
+    return {
+      resources: mergeBridgeResources(ALL_RESOURCES, resources ?? []),
+    };
+  });
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     const { uri } = request.params;
     return resourceRouter.read(uri);
+  });
+
+  // Built-in recipes are always available; a project can add its own prompts
+  // through `[BridgePromptType]` methods, which are expanded by the bridge.
+  server.setRequestHandler(ListPromptsRequestSchema, async () => {
+    const prompts = await liveClient.listBridgePrompts();
+    return { prompts: mergeBridgePrompts(prompts ?? [], ALL_PROMPTS) };
+  });
+
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    const { name, arguments: args } = request.params;
+    const builtin = getBuiltinPrompt(name, args ?? {});
+    if (builtin) {
+      return {
+        description: builtin.description ?? undefined,
+        messages: [{
+          role: "user",
+          content: { type: "text", text: builtin.text },
+        }],
+      };
+    }
+    const result = await liveClient.getBridgePrompt(name, args ?? {});
+    if (!result) throw new Error(`Unknown or unavailable Unity prompt: ${name}`);
+    return {
+      description: result.description ?? undefined,
+      messages: [{
+        role: result.role === "assistant" ? "assistant" : "user",
+        content: { type: "text", text: result.text },
+      }],
+    };
   });
 
   return server;

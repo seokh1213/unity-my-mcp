@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 
 import { ALL_RESOURCES } from "./index.js";
 
-test("ALL_RESOURCES has exactly four resources", () => {
-  assert.equal(ALL_RESOURCES.length, 4);
+test("ALL_RESOURCES has exactly six resources", () => {
+  assert.equal(ALL_RESOURCES.length, 6);
 });
 
 test("health/summary resource is registered with correct URI", () => {
@@ -40,8 +40,10 @@ test("resource URIs are stable and deterministic across reads", () => {
   assert.deepEqual(uris1, uris2);
   assert.deepEqual(uris1, [
     "unity-open-mcp://bridge/status",
+    "unity-open-mcp://diagnostics/doctor",
     "unity-open-mcp://health/baseline",
     "unity-open-mcp://health/summary",
+    "unity-open-mcp://recipes",
     "unity-open-mcp://tool-groups",
   ]);
 });
@@ -52,6 +54,8 @@ test("no unintended URIs are exposed", () => {
     "unity-open-mcp://health/baseline",
     "unity-open-mcp://bridge/status",
     "unity-open-mcp://tool-groups",
+    "unity-open-mcp://diagnostics/doctor",
+    "unity-open-mcp://recipes",
   ]);
   for (const r of ALL_RESOURCES) {
     assert.ok(allowed.has(r.uri), `unexpected URI: ${r.uri}`);

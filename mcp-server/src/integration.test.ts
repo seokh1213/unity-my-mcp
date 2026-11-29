@@ -118,8 +118,10 @@ test("integration: listResources returns exactly the capability URIs", async () 
       const uris = resources.map((r) => r.uri).sort();
       assert.deepEqual(uris, [
         "unity-open-mcp://bridge/status",
+        "unity-open-mcp://diagnostics/doctor",
         "unity-open-mcp://health/baseline",
         "unity-open-mcp://health/summary",
+        "unity-open-mcp://recipes",
         "unity-open-mcp://tool-groups",
       ]);
 

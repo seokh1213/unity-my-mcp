@@ -75,6 +75,7 @@ namespace UnityOpenMcpBridge
         private static readonly (string Name, string Title, bool IsMutating, string Gate)[] HardcodedTools =
         {
             ("unity_open_mcp_execute_csharp", "Execute C#", true,  "enforce"),
+            ("unity_open_mcp_csharp_query",   "Restricted C# Query", false, "n/a"),
             ("unity_open_mcp_invoke_method",  "Invoke Method", true,  "enforce"),
             ("unity_open_mcp_execute_menu",   "Execute Menu", true,   "enforce"),
             ("unity_open_mcp_find_members",   "Find Members", false, "n/a"),
@@ -372,6 +373,8 @@ namespace UnityOpenMcpBridge
             {
                 case "unity_open_mcp_execute_csharp":
                     return P("code: string", "usings: string[]", "paths_hint: string[]", "gate: string = \"enforce\"", "timeout_ms: int = 30000");
+                case "unity_open_mcp_csharp_query":
+                    return P("expression: string", "max_depth: int = 4", "max_items: int = 100", "timeout_ms: int = 30000");
                 case "unity_open_mcp_invoke_method":
                     return P("type_name: string", "method_name: string", "args: object[]", "is_static: bool = false", "assembly_name: string", "paths_hint: string[]", "gate: string = \"enforce\"", "timeout_ms: int = 30000");
                 case "unity_open_mcp_execute_menu":

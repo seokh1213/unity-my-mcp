@@ -44,9 +44,17 @@ export function readBridgeToolsTtlMs(): number {
 }
 
 /** Inventory payload returned by the bridge's `GET /tools`. */
+import type { BridgeToolDefinition } from "./bridge-catalog.js";
+
 export interface BridgeToolsInventory {
   tools: Set<string>;
   groups: Array<{ id: string; tools: string[] }>;
+  /**
+   * Full wire definitions the bridge published for project-defined tools
+   * (`[ProjectTool]` methods registered in the open Unity project). Empty
+   * when the bridge is an older build that sends names only.
+   */
+  definitions?: BridgeToolDefinition[];
 }
 
 export class BridgeToolsCache {

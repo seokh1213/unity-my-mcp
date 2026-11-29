@@ -472,13 +472,24 @@ test("shadergraph group is registered, gated, and auto-activating", () => {
   assert.equal(sg!.autoActivate, true);
 });
 
-test("shadergraph roster has all 4 shader_graph tools", () => {
+test("shadergraph roster has all 11 shader_graph tools", () => {
   const map = groupToTools();
-  assert.equal(map.shadergraph.length, 4);
-  assert.ok(map.shadergraph.includes("unity_open_mcp_shader_graph_create"));
-  assert.ok(map.shadergraph.includes("unity_open_mcp_shader_graph_open"));
-  assert.ok(map.shadergraph.includes("unity_open_mcp_shader_graph_node_add"));
-  assert.ok(map.shadergraph.includes("unity_open_mcp_shader_graph_node_connect"));
+  assert.equal(map.shadergraph.length, 11);
+  for (const suffix of [
+    "create",
+    "open",
+    "node_add",
+    "node_connect",
+    "node_remove",
+    "node_disconnect",
+    "node_duplicate",
+    "node_set_property",
+    "save",
+    "close",
+    "subgraph_create",
+  ]) {
+    assert.ok(map.shadergraph.includes(`unity_open_mcp_shader_graph_${suffix}`), suffix);
+  }
 });
 
 test("groupFor assigns shader_graph tools to shadergraph", () => {
@@ -511,12 +522,28 @@ test("vfx group is registered, gated, and auto-activating", () => {
   assert.equal(vfx!.autoActivate, true);
 });
 
-test("vfx roster has all 3 vfx tools", () => {
+test("vfx roster has all 15 vfx tools", () => {
   const map = groupToTools();
-  assert.equal(map.vfx.length, 3);
-  assert.ok(map.vfx.includes("unity_open_mcp_vfx_list"));
-  assert.ok(map.vfx.includes("unity_open_mcp_vfx_open"));
-  assert.ok(map.vfx.includes("unity_open_mcp_vfx_block_edit"));
+  assert.equal(map.vfx.length, 15);
+  for (const suffix of [
+    "list",
+    "open",
+    "block_edit",
+    "create",
+    "save",
+    "close",
+    "context_add",
+    "context_remove",
+    "context_connect",
+    "context_disconnect",
+    "context_set_property",
+    "block_add",
+    "block_remove",
+    "block_set_property",
+    "block_set_input",
+  ]) {
+    assert.ok(map.vfx.includes(`unity_open_mcp_vfx_${suffix}`), suffix);
+  }
 });
 
 test("groupFor assigns vfx tools to vfx", () => {
@@ -998,7 +1025,7 @@ test("TOOL_CATEGORY_OVERRIDES is small and every entry wins over the group", asy
   // fails the test.
   const overrideCount = Object.keys(TOOL_CATEGORY_OVERRIDES).length;
   assert.ok(
-    overrideCount <= 12,
+    overrideCount <= 18,
     `override map should stay small (got ${overrideCount}); the majority must derive from the group`,
   );
 

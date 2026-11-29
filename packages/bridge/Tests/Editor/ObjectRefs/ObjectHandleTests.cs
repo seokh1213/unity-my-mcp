@@ -21,6 +21,7 @@ namespace UnityOpenMcpBridge.Tests
                 Assert.That(json, Does.Contain("\"type\":\"UnityEngine.GameObject\""), "Must include type");
                 Assert.That(json, Does.Contain("\"name\":\"TestHandle_GO_Root\""), "Must include name");
                 Assert.That(json, Does.Contain("\"path\""), "GameObject must include hierarchy path");
+                Assert.That(json, Does.Contain("\"globalId\""), "Must include a reload-stable global ID");
             }
             finally
             {
@@ -212,6 +213,58 @@ namespace UnityOpenMcpBridge.Tests
             {
                 Object.DestroyImmediate(go);
             }
+        }
+
+        // The shared typed-tool asset-path vocabulary: Assets/-relative,
+        // forward slashes, no traversal, an enforced extension.
+        [Test]
+        public static void NormalizeAssetPath_PrefixesAssetsAndKeepsExtension()
+        {
+            var ok = ObjectReferenceResolver.TryNormalizeAssetPath(
+                "Materials/Floor.mat", ".mat", out var normalized, out var error);
+
+            Assert.IsTrue(ok);
+            Assert.AreEqual("Assets/Materials/Floor.mat", normalized);
+            Assert.IsNull(error);
+        }
+
+        [Test]
+        public static void NormalizeAssetPath_RejectsTraversalSegment()
+        {
+            var ok = ObjectReferenceResolver.TryNormalizeAssetPath(
+                "Assets/../Outside.asset", ".asset", out _, out var error);
+
+            Assert.IsFalse(ok);
+            StringAssert.Contains("must not contain '..'", error);
+        }
+
+        [Test]
+        public static void NormalizeAssetPath_RejectsAbsolutePath()
+        {
+            var ok = ObjectReferenceResolver.TryNormalizeAssetPath(
+                "/tmp/Floor.mat", ".mat", out _, out var error);
+
+            Assert.IsFalse(ok);
+            StringAssert.Contains("project-relative", error);
+        }
+
+        // A handle whose every locator missed reports what was tried, so an
+        // agent can tell a stale handle from a wrong one.
+        [Test]
+        public static void Resolve_ErrorListsAttemptedLocators()
+        {
+            var resolved = ObjectReferenceResolver.Resolve(new ObjectReference
+            {
+                InstanceId = 999999999,
+                TypeName = typeof(GameObject).FullName,
+                HierarchyPath = "Missing/Path",
+                Name = "MissingName",
+            }, out var error);
+
+            Assert.IsNull(resolved);
+            StringAssert.Contains("instanceId=999999999", error);
+            StringAssert.Contains("hierarchyPath='Missing/Path'", error);
+            StringAssert.Contains("name='MissingName'", error);
         }
 
         // ===================== M30-polish Plan 4 — T4.4 long-backed IDs =====================

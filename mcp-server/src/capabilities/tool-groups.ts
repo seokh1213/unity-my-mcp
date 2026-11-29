@@ -484,6 +484,7 @@ function assign(group: string, names: string[]): void {
 assign("core", [
   "unity_open_mcp_ping",
   "unity_open_mcp_execute_csharp",
+  "unity_open_mcp_csharp_query",
   "unity_open_mcp_invoke_method",
   "unity_open_mcp_execute_menu",
   "unity_open_mcp_find_members",
@@ -702,6 +703,15 @@ assign(
     "binding_composite_add",
     "controlscheme_add",
     "get",
+    "input_send",
+    "sequence_play",
+    "sequence_cancel",
+    "runtime_status",
+    "record_start",
+    "record_stop",
+    "recordings_list",
+    "replay",
+    "replay_stop",
   ].map((suffix) => `unity_open_mcp_inputsystem_${suffix}`),
 );
 
@@ -910,6 +920,13 @@ assign(
     "open",
     "node_add",
     "node_connect",
+    "node_remove",
+    "node_disconnect",
+    "node_duplicate",
+    "node_set_property",
+    "save",
+    "close",
+    "subgraph_create",
   ].map((suffix) => `unity_open_mcp_shader_graph_${suffix}`),
 );
 
@@ -931,6 +948,18 @@ assign(
     "list",
     "open",
     "block_edit",
+    "create",
+    "save",
+    "close",
+    "context_add",
+    "context_remove",
+    "context_connect",
+    "context_disconnect",
+    "context_set_property",
+    "block_add",
+    "block_remove",
+    "block_set_property",
+    "block_set_input",
   ].map((suffix) => `unity_open_mcp_vfx_${suffix}`),
 );
 

@@ -60,6 +60,7 @@ import { ALL_TOOLS } from "./tools/index.js";
 import { lockPath, readInstanceLock, classifyInstance, isPidAlive, hasRecentPendingTestRun, findInstanceLockByPort, type InstanceLock } from "./instance-discovery.js";
 import { PORT_ENV_VAR, EXPECTED_BRIDGE_WIRE_CONTRACT, BRIDGE_HOST_SAFE_TIMEOUT_CAP_MS } from "./constants.js";
 import { findUnityForProject, readProcessCommandLine } from "./running-unity.js";
+import { CAPTURABLE_OUTPUT_TOOLS, OutputStore } from "./output-store.js";
 import { PlaytestRecorder, PlaytestError, PLAYTEST_SESSION_TOOL, type ToolCaller } from "./playtest/recorder.js";
 import { Redactor, secretEnvValues } from "./playtest/redact.js";
 import { sessionsRoot, type SessionOwner } from "./playtest/session-store.js";
@@ -1134,6 +1135,12 @@ export class ToolRouter implements Router {
   private readonly modelCache = new AssetModelCache();
 
   /**
+   * File-backed output store (Library/SeokhUnityOpenMCP/Outputs). Large tool
+   * results are persisted here so the transcript only carries an id + size.
+   */
+  private readonly outputStore: OutputStore;
+
+  /**
    * M28-refactoring Plan 3 (T3.2) — named-tool dispatch map. Replaces the
    * former ~70-block `if (toolName === "...")` chain in routeCore. Each entry
    * binds the tool name to its route-handler method. The map is built lazily on
@@ -1188,6 +1195,10 @@ export class ToolRouter implements Router {
       // bridge's settle watch here so set_* returns once the game sees the size.
       ["unity_open_mcp_game_view", (l, a) => this.routeGameView(a, l)],
       ["unity_open_mcp_bridge_status", (l, a) => this.routeBridgeStatus(a, l)],
+      ["unity_open_mcp_output_capture", (l, a, id) => this.routeOutputCapture(l, a, id)],
+      ["unity_open_mcp_output_list", (_l, a) => this.routeOutputList(a)],
+      ["unity_open_mcp_output_read", (_l, a) => this.routeOutputRead(a)],
+      ["unity_open_mcp_output_delete", (_l, a) => this.routeOutputDelete(a)],
       // The status tool always answers (from the lock + /ping during a
       // reload) and is the one wait primitive (wait_until).
       [WAIT_TOOL, (l, a, id) => this.routeEditorStatus(a, l, id)],
@@ -1241,7 +1252,9 @@ export class ToolRouter implements Router {
     // 1970-era mtimes the tests plant and would win the comparison, reading
     // the wrong file).
     private globalLogPathOverride?: string,
-  ) {}
+  ) {
+    this.outputStore = new OutputStore(projectPath);
+  }
 
   async route(
     toolName: string,
@@ -3635,6 +3648,118 @@ export class ToolRouter implements Router {
   // visible so agents retry instead of treating it as a clean stop. The
   // `isError:false` contract is preserved — this is richer status, not an
   // error path.
+  // ---------------------------------------------------------------------
+  // File-backed outputs: run one allow-listed read-only tool, persist the
+  // full result, and hand back metadata so a large payload never has to sit
+  // in the conversation. The capture target list is the allow-list — an
+  // agent cannot persist a mutating tool's response here.
+  // ---------------------------------------------------------------------
+
+  private async routeOutputCapture(
+    live: LiveClient,
+    args: Record<string, unknown>,
+    identity: RequestIdentity,
+  ): Promise<CallToolResult> {
+    const tool = args.tool;
+    if (
+      typeof tool !== "string" ||
+      !(CAPTURABLE_OUTPUT_TOOLS as readonly string[]).includes(tool)
+    ) {
+      return localError(
+        "output_tool_not_allowed",
+        "tool must be one of the read-only tools listed in the input schema.",
+      );
+    }
+    const forwarded = args.arguments;
+    const targetArgs =
+      forwarded !== null && typeof forwarded === "object" && !Array.isArray(forwarded)
+        ? (forwarded as Record<string, unknown>)
+        : {};
+    const label = typeof args.label === "string" ? args.label : undefined;
+    const result = await this.routeCore(live, tool, targetArgs, identity);
+    try {
+      const metadata = await this.outputStore.write(
+        tool,
+        targetArgs,
+        result,
+        label,
+      );
+      return sourceResult({
+        status: "captured",
+        output: metadata,
+        nextStep:
+          "Call unity_open_mcp_output_read with this id and a bounded chunk.",
+      }, "local");
+    } catch (error) {
+      return localError(
+        "output_capture_failed",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  private async routeOutputList(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const limit = typeof args.limit === "number" ? args.limit : 20;
+    const outputs = await this.outputStore.list(limit);
+    return sourceResult({
+      status: "ok",
+      count: outputs.length,
+      outputs,
+    }, "local");
+  }
+
+  private async routeOutputRead(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (typeof args.id !== "string") {
+      return localError("missing_parameter", "id is required.");
+    }
+    const offset = typeof args.offset_chars === "number"
+      ? args.offset_chars
+      : 0;
+    const maxChars = typeof args.max_chars === "number"
+      ? args.max_chars
+      : undefined;
+    try {
+      const chunk = await this.outputStore.read(args.id, offset, maxChars);
+      return chunk
+        ? sourceResult({ status: "ok", ...chunk }, "local")
+        : localError("output_not_found", `Output '${args.id}' was not found.`);
+    } catch (error) {
+      return localError(
+        "invalid_output_id",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  private async routeOutputDelete(
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (args.confirm !== true) {
+      return localError(
+        "confirmation_required",
+        "Set confirm=true to delete this generated output.",
+      );
+    }
+    if (typeof args.id !== "string") {
+      return localError("missing_parameter", "id is required.");
+    }
+    try {
+      const deleted = await this.outputStore.delete(args.id);
+      return deleted
+        ? sourceResult({ status: "deleted", id: args.id }, "local")
+        : localError("output_not_found", `Output '${args.id}' was not found.`);
+    } catch (error) {
+      return localError(
+        "invalid_output_id",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
   private async routeBridgeStatus(
     _args: Record<string, unknown>,
     live: LiveClient,

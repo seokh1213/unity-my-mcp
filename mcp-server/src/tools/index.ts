@@ -1,6 +1,7 @@
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { ping } from "./ping.js";
 import { executeCsharp } from "./execute-csharp.js";
+import { csharpQuery } from "./csharp-query.js";
 import { invokeMethod } from "./invoke-method.js";
 import { executeMenu } from "./execute-menu.js";
 import { findMembers } from "./find-members.js";
@@ -56,6 +57,8 @@ import { listRules } from "./list-rules.js";
 import { pullEvents } from "./pull-events.js";
 import { readCompileErrors } from "./read-compile-errors.js";
 import { bridgeStatus } from "./bridge-status.js";
+import { doctor } from "./doctor.js";
+import { OUTPUT_FILE_TOOLS } from "./output-files.js";
 // M18 Plan 2 / T18.2.2 — manage_tools meta-tool (per-session tool-group
 // visibility). Server-only meta-tool; routes local, always visible regardless
 // of which groups the current session has activated.
@@ -236,6 +239,7 @@ import { inputsystemBindingAdd } from "./inputsystem-binding-add.js";
 import { inputsystemBindingCompositeAdd } from "./inputsystem-binding-composite-add.js";
 import { inputsystemControlschemeAdd } from "./inputsystem-controlscheme-add.js";
 import { inputsystemGet } from "./inputsystem-get.js";
+import { inputsystemRuntimeTools } from "./inputsystem-runtime.js";
 // M16 Plan 10 / T6.6.5 — ProBuilder extension tools. The bridge-side handlers
 // are embedded in the bridge (compile-gated by UNITY_OPEN_MCP_EXT_PROBUILDER,
 // active when com.unity.probuilder is present).
@@ -407,6 +411,7 @@ import { shaderGraphCreate } from "./shader-graph-create.js";
 import { shaderGraphOpen } from "./shader-graph-open.js";
 import { shaderGraphNodeAdd } from "./shader-graph-node-add.js";
 import { shaderGraphNodeConnect } from "./shader-graph-node-connect.js";
+import { shaderGraphAdvancedTools } from "./shader-graph-advanced.js";
 // M20 Plan 7 / T20.7.2 — VFX Graph extension tools. Compile-gated in the
 // bridge (UNITY_OPEN_MCP_EXT_VFX on com.unity.visualeffectgraph) AND auto-
 // activating — the second domain under the package-detection auto-activation
@@ -423,6 +428,7 @@ import { shaderGraphNodeConnect } from "./shader-graph-node-connect.js";
 import { vfxList } from "./vfx-list.js";
 import { vfxOpen } from "./vfx-open.js";
 import { vfxBlockEdit } from "./vfx-block-edit.js";
+import { vfxAdvancedTools } from "./vfx-advanced.js";
 // M20 Plan 7 / T20.7.3 — Memory Profiler snapshot capture. Compile-gated in
 // the bridge (UNITY_OPEN_MCP_EXT_MEMORYPROFILER on com.unity.memoryprofiler) +
 // auto-activating — the third domain under the package-detection auto-activation
@@ -562,6 +568,7 @@ export const PLAYTEST_TOOLS: Tool[] = [uiSnapshot, gameView, playtestWait, playt
 export const M2_TOOLS: Tool[] = [
   ping,
   executeCsharp,
+  csharpQuery,
   invokeMethod,
   executeMenu,
   findMembers,
@@ -631,7 +638,11 @@ export const M14_TOOLS: Tool[] = [readCompileErrors];
 // these carry no tool-group assignment → they are always-visible meta-tools
 // (operators reach them; the agent skill does NOT document them in mutate/gate
 // sections). See docs/api/mcp-tools.md.
-export const BRIDGE_ADMIN_TOOLS: Tool[] = [bridgeStatus];
+export const BRIDGE_ADMIN_TOOLS: Tool[] = [
+  bridgeStatus,
+  doctor,
+  ...OUTPUT_FILE_TOOLS,
+];
 
 // M18 Plan 2 / T18.2.2 — manage_tools meta-tool. Server-only, local-routed,
 // and always visible regardless of which groups the current session has
@@ -889,6 +900,7 @@ export const M16_PLAN10_INPUTSYSTEM_TOOLS: Tool[] = [
   inputsystemBindingCompositeAdd,
   inputsystemControlschemeAdd,
   inputsystemGet,
+  ...inputsystemRuntimeTools,
 ];
 
 // M16 Plan 10 / T6.6.5 — ProBuilder extension tools. Four mutating members
@@ -1114,6 +1126,7 @@ export const M20_PLAN7_SHADERGRAPH_TOOLS: Tool[] = [
   shaderGraphOpen,
   shaderGraphNodeAdd,
   shaderGraphNodeConnect,
+  ...shaderGraphAdvancedTools,
 ];
 
 // M20 Plan 7 / T20.7.2 — VFX Graph extension tools. Compile-gated in the
@@ -1130,6 +1143,7 @@ export const M20_PLAN7_VFX_TOOLS: Tool[] = [
   vfxList,
   vfxOpen,
   vfxBlockEdit,
+  ...vfxAdvancedTools,
 ];
 
 // M20 Plan 7 / T20.7.3 — Memory Profiler snapshot capture. Compile-gated in

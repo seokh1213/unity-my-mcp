@@ -18091,5 +18091,1082 @@
       },
       "type": "object"
     }
+  },
+  "unity_open_mcp_csharp_query": {
+    "description": "Run one read-only C# expression over bounded Unity snapshot DTOs. Use Q.SceneObjects(), Q.Components(), Q.Assets(), Q.Selection(), or Q.EditorState(), then pure LINQ/string operations. Unlike execute_csharp, this tool exposes no live Unity objects, blocks statements, assignment, loops, reflection, I/O, threading, process APIs, and non-allow-listed calls.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expression": {
+          "description": "One C# expression. Example: Q.SceneObjects(null, 200).Where(x => x.ActiveInHierarchy).Select(x => x.Path).ToArray(). Source methods accept a filter and/or maxResults and return immutable snapshot DTOs.",
+          "maxLength": 4000,
+          "type": "string"
+        },
+        "max_depth": {
+          "default": 4,
+          "description": "Maximum reflective result depth.",
+          "maximum": 6,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_items": {
+          "default": 100,
+          "description": "Maximum serialized items per returned collection.",
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "timeout_ms": {
+          "default": 30000,
+          "maximum": 55000,
+          "minimum": 1000,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "expression"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_doctor": {
+    "description": "Run one non-mutating installation and runtime diagnostic. Checks the Unity project layout/version, private bridge and verify package IDs, resolved package alignment, server compatibility, writable Library, official-package conflicts, and the live bridge when available. Returns machine-readable pass/warn/fail checks with repair actions. Works while the bridge is offline because package checks read the project from disk.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_output_capture": {
+    "description": "Run one allow-listed read-only Unity tool and persist its complete MCP result under Library/SeokhUnityOpenMCP/Outputs. Returns compact metadata instead of the potentially large result. Use output_read to retrieve only the chunks needed for analysis.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "description": "Arguments forwarded to the captured tool.",
+          "type": "object"
+        },
+        "label": {
+          "description": "Optional human-readable label.",
+          "maxLength": 120,
+          "type": "string"
+        },
+        "tool": {
+          "description": "Read-only tool to execute and capture.",
+          "enum": [
+            "unity_open_mcp_csharp_query",
+            "unity_open_mcp_component_get",
+            "unity_open_mcp_editor_status",
+            "unity_open_mcp_gameobject_find",
+            "unity_open_mcp_object_get_data",
+            "unity_open_mcp_package_list",
+            "unity_open_mcp_read_asset",
+            "unity_open_mcp_scene_get_data",
+            "unity_open_mcp_scene_list_opened",
+            "unity_open_mcp_selection_get",
+            "unity_open_mcp_shader_graph_open",
+            "unity_open_mcp_vfx_open",
+            "unity_senses_capture_inline",
+            "unity_senses_profiler_capture_frame",
+            "unity_senses_read_console",
+            "unity_senses_screenshot",
+            "unity_senses_spatial_query"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_output_list": {
+    "description": "List recent file-backed MCP outputs with ids, source tools, sizes, labels, timestamps, and error state. Reads only this project's private Library output directory.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 20,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_output_read": {
+    "description": "Read a bounded character chunk from one file-backed MCP output. Follow nextOffsetChars until null; avoid loading the entire output unless needed.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "UUID returned by output_capture or output_list.",
+          "type": "string"
+        },
+        "max_chars": {
+          "default": 32768,
+          "maximum": 131072,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset_chars": {
+          "default": 0,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_output_delete": {
+    "description": "Delete one generated file-backed MCP output from Library/SeokhUnityOpenMCP/Outputs. Requires confirm=true and cannot address files outside that directory.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "description": "Must be true to delete the output.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "UUID returned by output_capture or output_list.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "confirm"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_input_send": {
+    "description": "Queue one Input System value in Play Mode, with optional timed release. control_path uses Input System syntax such as '<Keyboard>/space', '<Mouse>/position', or '<Gamepad>/leftStick'; value_json is a number, boolean, or vector array matching the control value type; hold_seconds schedules an automatic zero/release (0 leaves the value set). Play-mode only — refuses with `play_mode_required` otherwise. Gate-free.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "control_path": {
+          "description": "Control path such as <Keyboard>/space or <Gamepad>/leftStick.",
+          "type": "string"
+        },
+        "hold_seconds": {
+          "default": 0,
+          "maximum": 300,
+          "minimum": 0,
+          "type": "number"
+        },
+        "value_json": {
+          "default": "1",
+          "description": "JSON number, boolean, or vector array matching the control.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "control_path"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_sequence_play": {
+    "description": "Schedule a deterministic PlayMode input timeline (up to 256 events / 300 seconds). events_json is a bare JSON array of {at_seconds, control_path, value_json} objects; value_json is a string. Events are queued on Editor updates and consumed by the next Input System update. Play-mode only. Gate-free.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "events_json": {
+          "description": "JSON array of {at_seconds,control_path,value_json} objects; value_json is a string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "events_json"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_sequence_cancel": {
+    "description": "Cancel a scheduled PlayMode input sequence.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "sequence_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence_id"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_runtime_status": {
+    "description": "Read PlayMode input sequences plus active recording/replay progress. Read-only, gate-free; safe to poll from Edit Mode.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_record_start": {
+    "description": "Start a bounded InputEventTrace in Play Mode; stopping persists it under Library/UnityOpenMCP/InputRecordings. Optionally filter the trace to one device or control path (device_path, e.g. '<Keyboard>'). A recording left open when play mode exits is auto-stopped and saved. Play-mode only. Gate-free.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "buffer_mb": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "device_path": {
+          "description": "Optional device/control filter such as <Keyboard>.",
+          "type": "string"
+        },
+        "recording_id": {
+          "description": "Optional id using letters, digits, dot, dash, or underscore.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_record_stop": {
+    "description": "Stop the active input trace and write its .inputtrace file under Library.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_recordings_list": {
+    "description": "List persisted Input System recordings from Library/UnityOpenMCP/InputRecordings. Read-only, gate-free.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_results": {
+          "default": 100,
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_replay": {
+    "description": "Replay a persisted input recording in Play Mode using timed (original event timestamps), frames (recorded frame markers), or immediate (queue all events now) mode. map_to_new_devices (default true) maps every recorded device to a new instance so a capture replays on another layout. Play-mode only. Gate-free.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "map_to_new_devices": {
+          "default": true,
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "timed",
+          "enum": [
+            "timed",
+            "frames",
+            "immediate"
+          ]
+        },
+        "recording_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "recording_id"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_inputsystem_replay_stop": {
+    "description": "Stop the active input replay and remove temporary replay devices.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_node_remove": {
+    "description": "Remove a deletable Shader Graph node by node_id, including its edges.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Shader Graph or Sub Graph asset path.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "node_id": {
+          "description": "Stable node id returned by node_add, node_duplicate, or graph_open.",
+          "type": "string"
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "node_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_node_disconnect": {
+    "description": "Remove one exact Shader Graph edge by source/destination node and slot ids.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Shader Graph or Sub Graph asset path.",
+          "type": "string"
+        },
+        "destination_node_id": {
+          "description": "Stable node id returned by node_add, node_duplicate, or graph_open.",
+          "type": "string"
+        },
+        "destination_slot": {
+          "default": 0,
+          "type": "integer"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source_node_id": {
+          "description": "Stable node id returned by node_add, node_duplicate, or graph_open.",
+          "type": "string"
+        },
+        "source_slot": {
+          "default": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asset_path",
+        "source_node_id",
+        "destination_node_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_node_duplicate": {
+    "description": "Duplicate a Shader Graph node with its serialized settings and slots.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Shader Graph or Sub Graph asset path.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "node_id": {
+          "description": "Stable node id returned by node_add, node_duplicate, or graph_open.",
+          "type": "string"
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "position": {
+          "description": "Optional graph position as 'x,y'; defaults to a 40px offset.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_path",
+        "node_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_node_set_property": {
+    "description": "Patch serialized fields on one Shader Graph node using a partial Editor JSON object.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Shader Graph or Sub Graph asset path.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "node_id": {
+          "description": "Stable node id returned by node_add, node_duplicate, or graph_open.",
+          "type": "string"
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "properties_json": {
+          "description": "Partial Unity Editor JSON object keyed by serialized field name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_path",
+        "node_id",
+        "properties_json",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_save": {
+    "description": "Save a Shader Graph/Sub Graph, using the open graph window when available.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Shader Graph or Sub Graph asset path.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_close": {
+    "description": "Close all Shader Graph windows editing asset_path, optionally saving first.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Shader Graph or Sub Graph asset path.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "save_first": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "asset_path",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_shader_graph_subgraph_create": {
+    "description": "Create a blank Shader Sub Graph with one Vector4 output.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the graph asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "subgraph_path": {
+          "description": "Destination path ending in .shadersubgraph.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subgraph_path",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_create": {
+    "description": "Create an empty Visual Effect Graph asset.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_save": {
+    "description": "Persist a VFX graph model and all of its sub-assets.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_close": {
+    "description": "Close every VFX Graph window displaying asset_path, optionally saving first.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "save_first": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "asset_path",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_context_add": {
+    "description": "Add a Spawn, Initialize, Update, Output, or fully-qualified VFX context.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "context_type": {
+          "description": "Friendly name or full UnityEditor.VFX context type.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "label": {
+          "description": "Optional context label.",
+          "type": "string"
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "position": {
+          "description": "Optional position as 'x,y'.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_path",
+        "context_type",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_context_remove": {
+    "description": "Remove a VFX context with its blocks and flow links.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "context_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_context_set_property": {
+    "description": "Patch one context-level VFX setting (e.g. a Spawn context's loopDuration / loopCount / delayBeforeLoop / delayAfterLoop) on an exact context id.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "property": {
+          "description": "Serialized [VFXSetting] name, e.g. 'loopDuration' or 'loopCount'.",
+          "type": "string"
+        },
+        "value_json": {
+          "description": "JSON scalar. Enum settings accept the member name ('Constant') or its ordinal (1); read current values from vfx_open's graphModel.contexts[].settings.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_path",
+        "context_id",
+        "property",
+        "value_json",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_context_connect": {
+    "description": "Connect one VFX context flow output to another context flow input.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "destination_context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "destination_slot": {
+          "default": 0,
+          "type": "integer"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source_context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "source_slot": {
+          "default": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asset_path",
+        "source_context_id",
+        "destination_context_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_context_disconnect": {
+    "description": "Disconnect one exact VFX context flow edge; missing edges are a no-op.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "destination_context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "destination_slot": {
+          "default": 0,
+          "type": "integer"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source_context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "source_slot": {
+          "default": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asset_path",
+        "source_context_id",
+        "destination_context_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_block_add": {
+    "description": "Add a block such as Gravity or SetAttribute to a VFX context.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "block_type": {
+          "description": "Friendly class name or full UnityEditor.VFX block type.",
+          "type": "string"
+        },
+        "context_id": {
+          "description": "Context id returned by context_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "index": {
+          "default": -1,
+          "description": "Insertion index; -1 appends.",
+          "type": "integer"
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "context_id",
+        "block_type",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_block_remove": {
+    "description": "Remove a VFX block by exact block_id.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "block_id": {
+          "description": "Block id returned by block_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "asset_path",
+        "block_id",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_block_set_property": {
+    "description": "Patch one serialized field on an exact VFX block.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "block_id": {
+          "description": "Block id returned by block_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "property": {
+          "description": "Serialized field name.",
+          "type": "string"
+        },
+        "value_json": {
+          "description": "JSON scalar, object, or array.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_path",
+        "block_id",
+        "property",
+        "value_json",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
+  },
+  "unity_open_mcp_vfx_block_set_input": {
+    "description": "Set an unlinked VFX block input slot to a primitive or vector value.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_path": {
+          "description": "Visual Effect Graph asset path ending in .vfx.",
+          "type": "string"
+        },
+        "block_id": {
+          "description": "Block id returned by block_add or vfx_open.graphModel.",
+          "type": "string"
+        },
+        "gate": {
+          "default": "enforce",
+          "enum": [
+            "enforce",
+            "warn",
+            "off"
+          ]
+        },
+        "input_name": {
+          "description": "Input slot name.",
+          "type": "string"
+        },
+        "paths_hint": {
+          "description": "Mutation scope containing the .vfx asset path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "value_json": {
+          "description": "Primitive JSON or a vector array such as [0,-9.81,0].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_path",
+        "block_id",
+        "input_name",
+        "value_json",
+        "paths_hint"
+      ],
+      "type": "object"
+    }
   }
 }

@@ -4,6 +4,14 @@ import type { Router } from "./router.js";
 import type { MutationEnvelope } from "./gate-error.js";
 import { PingCache, type PingSnapshot } from "./ping-cache.js";
 import type { BridgeToolsInventory } from "./bridge-tools-cache.js";
+import {
+  parsePromptDefinitions,
+  parseResourceDefinitions,
+  parseToolDefinitions,
+  type BridgePromptDefinition,
+  type BridgePromptResult,
+  type BridgeResourceDefinition,
+} from "./bridge-catalog.js";
 import { BridgeToolsCache } from "./bridge-tools-cache.js";
 import { StaleAssemblyCache } from "./stale-assembly-cache.js";
 import { EditorWedgeCache, scanForFdExhaustion } from "./editor-wedge.js";
@@ -2250,10 +2258,90 @@ export class LiveClient implements Router {
       const body = (await res.json()) as {
         tools?: string[];
         groups?: Array<{ id: string; tools: string[] }>;
+        definitions?: unknown;
       };
       const tools = new Set<string>(Array.isArray(body.tools) ? body.tools : []);
       const groups = Array.isArray(body.groups) ? body.groups : [];
-      return { tools, groups };
+      const definitions = parseToolDefinitions(body.definitions);
+      return { tools, groups, definitions };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Project-defined bridge resources (`GET /resources`). Null when the bridge
+   * is unreachable or the body is malformed; an empty array means the project
+   * declares none.
+   */
+  async listBridgeResources(): Promise<BridgeResourceDefinition[] | null> {
+    try {
+      const res = await this.fetchWithTimeout(
+        "/resources",
+        { method: "GET" },
+        5_000,
+      );
+      if (!res.ok) return null;
+      return parseResourceDefinitions(await res.json());
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read one bridge resource route (`GET /resources/<route>`). */
+  async readBridgeResource(
+    route: string,
+  ): Promise<{ text: string; mimeType?: string } | null> {
+    try {
+      const res = await this.fetchWithTimeout(
+        `/resources/${route}`,
+        { method: "GET" },
+        10_000,
+      );
+      if (!res.ok) return null;
+      return {
+        text: await res.text(),
+        mimeType: res.headers.get("content-type")?.split(";", 1)[0],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Project-defined prompts (`GET /prompts`). */
+  async listBridgePrompts(): Promise<BridgePromptDefinition[] | null> {
+    try {
+      const res = await this.fetchWithTimeout(
+        "/prompts",
+        { method: "GET" },
+        5_000,
+      );
+      if (!res.ok) return null;
+      return parsePromptDefinitions(await res.json());
+    } catch {
+      return null;
+    }
+  }
+
+  /** Expand one project-defined prompt (`POST /prompts/<name>`). */
+  async getBridgePrompt(
+    name: string,
+    args: Record<string, string>,
+  ): Promise<BridgePromptResult | null> {
+    try {
+      const res = await this.fetchWithTimeout(
+        `/prompts/${encodeURIComponent(name)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(args),
+        },
+        10_000,
+      );
+      if (!res.ok) return null;
+      const result = (await res.json()) as Partial<BridgePromptResult>;
+      if (typeof result.text !== "string") return null;
+      return result as BridgePromptResult;
     } catch {
       return null;
     }

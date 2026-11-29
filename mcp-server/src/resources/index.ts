@@ -41,9 +41,31 @@ export const toolGroups: Resource = {
     "availability and the per-tool roster.",
 };
 
+// Always-visible diagnostics: the same report the doctor tool returns, as a
+// resource so an agent can read install health without spending a tool call.
+export const doctorReport: Resource = {
+  uri: "unity-open-mcp://diagnostics/doctor",
+  name: "Doctor report",
+  mimeType: "application/json",
+  description:
+    "Disk-first installation, private-package version, project, and cached live-bridge diagnostics.",
+};
+
+// Built-in workflow recipes (safe changes, diagnosis, Shader/VFX authoring,
+// gameplay input testing) exposed as MCP prompts.
+export const recipes: Resource = {
+  uri: "unity-open-mcp://recipes",
+  name: "Unity workflow recipes",
+  mimeType: "application/json",
+  description:
+    "Built-in reusable prompt recipes for safe changes, diagnosis, Shader/VFX authoring, and gameplay input testing.",
+};
+
 export const ALL_RESOURCES: Resource[] = [
   healthSummary,
   healthBaseline,
   bridgeStatus,
   toolGroups,
+  doctorReport,
+  recipes,
 ];

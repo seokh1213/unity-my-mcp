@@ -7,6 +7,7 @@ using System.Text;
 using UnityOpenMcpBridge.MetaTools;
 using UnityEditor;
 using UnityEngine;
+using UnityOpenMcpBridge.ObjectRefs;
 
 namespace UnityOpenMcpBridge.TypedTools
 {
@@ -336,9 +337,12 @@ namespace UnityOpenMcpBridge.TypedTools
             return ToolDispatchResult.Ok(sb.ToString());
         }
 
-        // Validate the asset_path for an asmdef op: required, Assets/-rooted,
-        // .asmdef extension, no parent-traversal escape. Returns the normalized
-        // forward-slash path or null (+ an error result) when invalid.
+        // Validate the asset_path for an asmdef op: required, project-relative
+        // and writable under Assets/, .asmdef extension, no parent-traversal
+        // escape. Returns the normalized forward-slash path or null (+ an error
+        // result) when invalid. The rules are the shared typed-tool asset-path
+        // vocabulary (ObjectReferenceResolver.TryNormalizeAssetPath), so an
+        // asmdef path is validated exactly like a prefab / material / .asset one.
         private static string ResolveAsmdefPath(string body, out ToolDispatchResult error)
         {
             var assetPath = JsonBody.GetString(body, "asset_path");
@@ -348,23 +352,10 @@ namespace UnityOpenMcpBridge.TypedTools
                     "'asset_path' is required and must start with 'Assets/' and end with '.asmdef'.");
                 return null;
             }
-            var normalized = assetPath.Replace('\\', '/').Trim('/');
-            if (!normalized.StartsWith("Assets/"))
+            if (!ObjectReferenceResolver.TryNormalizeAssetPath(
+                    assetPath, ".asmdef", out var normalized, out var message))
             {
-                error = ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must start with 'Assets/': '{normalized}'.");
-                return null;
-            }
-            if (!normalized.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
-            {
-                error = ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must end with '.asmdef': '{normalized}'.");
-                return null;
-            }
-            if (normalized.Contains(".."))
-            {
-                error = ToolDispatchResult.Fail("invalid_paths",
-                    $"asset_path must not contain '..': '{normalized}'.");
+                error = ToolDispatchResult.Fail("invalid_paths", message);
                 return null;
             }
             error = null;

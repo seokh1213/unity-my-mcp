@@ -6,6 +6,7 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityOpenMcpBridge.MetaTools;
+using UnityOpenMcpBridge.ObjectRefs;
 using UnityOpenMcpBridge.TypedTools;
 using Object = UnityEngine.Object;
 
@@ -86,7 +87,7 @@ namespace UnityOpenMcpBridge.Tests
             try
             {
                 var r = Dispatch("unity_open_mcp_component_get",
-                    "{\"in_prefab\":\"" + CratePath + "\",\"instance_id\":\"" + go.GetInstanceID() +
+                    "{\"in_prefab\":\"" + CratePath + "\",\"instance_id\":\"" + InstanceId.Of(go) +
                     "\",\"type_name\":\"UnityEngine.Transform\"}");
                 Assert.IsFalse(r.Success);
                 Assert.AreEqual("gameobject_not_found", r.ErrorCode);

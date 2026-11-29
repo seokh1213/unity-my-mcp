@@ -24,6 +24,8 @@ namespace UnityOpenMcpBridge
         {
             // ----- None: read-only, no settle -----
             { "unity_open_mcp_find_members",     LifecyclePolicy.None },
+            // Restricted expressions read immutable snapshots; nothing to settle.
+            { "unity_open_mcp_csharp_query",     LifecyclePolicy.None },
             { "unity_open_mcp_validate_edit",    LifecyclePolicy.None },
             { "unity_open_mcp_checkpoint_create",LifecyclePolicy.None },
             { "unity_open_mcp_delta",            LifecyclePolicy.None },
