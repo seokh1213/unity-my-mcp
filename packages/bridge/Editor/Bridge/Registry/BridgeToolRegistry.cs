@@ -195,13 +195,16 @@ namespace UnityOpenMcpBridge
                 {
                     var allowed = entry.Parameters.Length == 0
                         ? "(none)"
-                        : string.Join(", ", entry.Parameters.Select(p => char.ToLowerInvariant(p.Name[0]) + p.Name.Substring(1)));
+                        : string.Join(", ", entry.Parameters.Select(p => BridgeMethodBinder.ToWireName(p.Name)));
                     return ToolDispatchResult.Fail("validation_error",
                         $"Unknown parameter(s) for tool '{toolName}': {string.Join(", ", unknown)}. " +
                         $"Allowed: {allowed}.");
                 }
 
-                var args = ExtractArguments(entry, body);
+                // Binding is shared with the project-defined prompt surface
+                // (BridgeMethodBinder): same wire-name lookup, same defaults,
+                // same JSON type conversion.
+                var args = BridgeMethodBinder.Bind(entry.Parameters, body);
                 if (args == null)
                     return ToolDispatchResult.Fail("missing_parameter", $"Required parameter missing for tool '{toolName}'");
 
@@ -236,8 +239,8 @@ namespace UnityOpenMcpBridge
         // Returns null when the body is absent/not an object (nothing to check);
         // returns the list of unknown keys (possibly empty) otherwise. A
         // parameter is "known" if its lowercased-first-char name matches a
-        // declared parameter name — mirrors the lookup key ExtractArguments
-        // uses, so the two never disagree.
+        // declared parameter name — mirrors BridgeMethodBinder.ToWireName, the
+        // lookup key the binder binds with, so the two never disagree.
         //
         // feedback (2026-08-17) — TRANSPORT_ENVELOPE_KEYS are pre-seeded into
         // the known set: the dispatcher consumes them from the raw body for
@@ -267,7 +270,7 @@ namespace UnityOpenMcpBridge
             {
                 var name = entry.Parameters[i].Name;
                 if (name.Length > 0)
-                    known.Add(char.ToLowerInvariant(name[0]) + name.Substring(1));
+                    known.Add(BridgeMethodBinder.ToWireName(name));
             }
 
             var unknown = new List<string>();
@@ -276,53 +279,6 @@ namespace UnityOpenMcpBridge
                 if (!known.Contains(key)) unknown.Add(key);
             }
             return unknown;
-        }
-
-        private static object[] ExtractArguments(BridgeToolEntry entry, string body)
-        {
-            if (entry.Parameters.Length == 0)
-                return Array.Empty<object>();
-
-            var args = new object[entry.Parameters.Length];
-            // A nested patch/condition payload (JsonBody.PatchArrayKeys) may carry
-            // keys that share a parameter's name; read the other parameters from
-            // the depth-1 projection so a nested key never shadows a top-level
-            // one. Bodies without such a key are returned unchanged.
-            var scope = JsonBody.SelectorScope(body);
-
-            for (int i = 0; i < entry.Parameters.Length; i++)
-            {
-                var param = entry.Parameters[i];
-                var paramName = char.ToLowerInvariant(param.Name[0]) + param.Name.Substring(1);
-                var paramType = param.ParameterType;
-                var hasDefault = param.HasDefaultValue;
-                var isNullable = !paramType.IsValueType || Nullable.GetUnderlyingType(paramType) != null;
-
-                // JsonBody.GetRawValue wraps the key in quotes itself; pass the bare key.
-                var rawValue = JsonBody.IsPatchArrayKey(paramName)
-                    ? JsonBody.GetTopLevelRawValue(body, paramName)
-                    : JsonBody.GetRawValue(scope, paramName);
-                if (rawValue == null)
-                {
-                    if (hasDefault)
-                    {
-                        args[i] = param.DefaultValue;
-                        continue;
-                    }
-
-                    if (isNullable)
-                    {
-                        args[i] = null;
-                        continue;
-                    }
-
-                    return null;
-                }
-
-                args[i] = ConvertValue(rawValue.Trim(), paramType);
-            }
-
-            return args;
         }
 
         internal static object ConvertValue(string raw, Type targetType)
@@ -375,6 +331,17 @@ namespace UnityOpenMcpBridge
                 var s = StripJsonQuotes(raw);
                 if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) return v;
                 return 0d;
+            }
+
+            // Project-defined tools and prompts may declare decimal parameters;
+            // without this branch the raw wire string fell through to the
+            // string passthrough and Method.Invoke threw "String cannot be
+            // converted to System.Decimal".
+            if (targetType == typeof(decimal))
+            {
+                var s = StripJsonQuotes(raw);
+                if (decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) return v;
+                return 0m;
             }
 
             if (targetType == typeof(bool))
