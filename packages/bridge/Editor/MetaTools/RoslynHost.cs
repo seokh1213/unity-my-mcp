@@ -483,6 +483,18 @@ namespace UnityOpenMcpBridge.MetaTools
             }
         }
 
+        // Restricted-query policy walks the tree instead of pattern-matching
+        // the text. Returns null when Roslyn is not available, in which case
+        // the caller keeps the text-only rules.
+        internal static object ParseForPolicy(string expression)
+        {
+            if (!Initialize() || _cacs == null) return null;
+            var cstType = _cacs.GetType("Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree");
+            if (cstType == null) return null;
+            var (tree, _) = ParseSyntaxTree(expression, cstType);
+            return tree;
+        }
+
         private static (object syntaxTree, string error) ParseSyntaxTree(string source, Type syntaxTreeType)
         {
             var cstType = _cacs.GetType("Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree");

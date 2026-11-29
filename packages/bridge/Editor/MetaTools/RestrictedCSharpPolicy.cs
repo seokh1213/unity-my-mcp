@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -78,6 +79,18 @@ namespace UnityOpenMcpBridge.MetaTools
                 return Refuse("restricted_mutation_denied",
                     "Assignment and increment/decrement operators are not allowed.",
                     out errorCode, out message);
+            if (masked.Contains("?."))
+                return Refuse("restricted_syntax_denied",
+                    "Null-conditional member access is not allowed.",
+                    out errorCode, out message);
+            // A cast or parenthesized callee followed by "(" is a delegate
+            // invocation, e.g. ((Func<string,string>)IO.File.ReadAllText)(...).
+            // It defeats the name-only allow-list, so reject the shape even
+            // when Roslyn is unavailable for the tree walk below.
+            if (Regex.IsMatch(masked, @"\)\s*\("))
+                return Refuse("restricted_syntax_denied",
+                    "Indirect invocation of a delegate is not allowed.",
+                    out errorCode, out message);
             if (Regex.IsMatch(masked,
                 @"\b[A-Za-z_]\w*\s*<[^;\r\n]{1,160}>\s*\("))
                 return Refuse("restricted_syntax_denied",
@@ -115,9 +128,119 @@ namespace UnityOpenMcpBridge.MetaTools
                     "Snapshot source calls are not allowed inside lambdas.",
                     out errorCode, out message);
 
+            // Text matching alone cannot see call shapes: a cast plus a line
+            // break turns any method into a call the pattern misses. Once
+            // Roslyn is available, walk the tree and require the callee of
+            // every invocation to be a plain name or member access.
+            if (!ValidateSyntax(expression, out errorCode, out message))
+                return false;
+
             errorCode = null;
             message = null;
             return true;
+        }
+
+        private static bool ValidateSyntax(
+            string expression, out string errorCode, out string message)
+        {
+            errorCode = null;
+            message = null;
+            var tree = RoslynHost.ParseForPolicy("var __probe = (" + expression + ");");
+            if (tree == null) return true; // Roslyn unavailable: text rules only.
+
+            object root;
+            try
+            {
+                root = tree.GetType().GetMethod("GetRoot", Type.EmptyTypes)
+                    ?.Invoke(tree, null);
+            }
+            catch
+            {
+                return true;
+            }
+            if (root == null) return true;
+
+            var pending = new Stack<object>();
+            pending.Push(root);
+            while (pending.Count > 0)
+            {
+                var node = pending.Pop();
+                var kind = node.GetType().Name;
+                if (kind == "CastExpressionSyntax")
+                    return Refuse("restricted_syntax_denied",
+                        "Cast expressions are not allowed.", out errorCode, out message);
+
+                if (kind == "InvocationExpressionSyntax")
+                {
+                    var callee = node.GetType().GetProperty("Expression")?.GetValue(node);
+                    var calleeKind = callee?.GetType().Name;
+                    string name = null;
+                    if (calleeKind == "IdentifierNameSyntax" || calleeKind == "GenericNameSyntax")
+                        name = ReadIdentifier(callee, "Identifier");
+                    else if (calleeKind == "MemberAccessExpressionSyntax")
+                        name = ReadIdentifier(
+                            callee.GetType().GetProperty("Name")?.GetValue(callee), "Identifier");
+                    else
+                        return Refuse("restricted_syntax_denied",
+                            "Only direct method calls are allowed in a restricted query.",
+                            out errorCode, out message);
+
+                    if (string.IsNullOrEmpty(name) || !AllowedCalls.Contains(name))
+                        return Refuse("restricted_call_denied",
+                            $"Method '{name ?? "?"}' is not in the restricted query allow-list.",
+                            out errorCode, out message);
+                }
+
+                foreach (var child in ChildNodes(node))
+                    if (child != null) pending.Push(child);
+            }
+            return true;
+        }
+
+        private static string ReadIdentifier(object node, string property)
+        {
+            try
+            {
+                var token = node?.GetType().GetProperty(property)?.GetValue(node);
+                return token?.GetType().GetProperty("ValueText")?.GetValue(token) as string;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static IEnumerable<object> ChildNodes(object node)
+        {
+            object list;
+            try
+            {
+                list = node.GetType()
+                    .GetMethod("ChildNodesAndTokens", Type.EmptyTypes)
+                    ?.Invoke(node, null);
+            }
+            catch
+            {
+                yield break;
+            }
+            if (!(list is IEnumerable items)) yield break;
+            foreach (var item in items)
+            {
+                if (item == null) continue;
+                var isNode = item.GetType().GetProperty("IsNode")?.GetValue(item) as bool?;
+                if (isNode != true) continue;
+                object child = null;
+                try
+                {
+                    child = item.GetType().GetMethod("AsNode", Type.EmptyTypes)
+                        ?.Invoke(item, null);
+                }
+                catch
+                {
+                    // Ignore a shape the reflection surface does not expose.
+                }
+                if (child != null) yield return child;
+            }
         }
 
         private static bool Refuse(
