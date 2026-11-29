@@ -50,8 +50,29 @@ namespace UnityOpenMcpBridge.Tests.ProjectSdk
             {
                 var record = BridgeJobStore.Get(id);
                 Assert.AreEqual(0, record.attempts);
+                Assert.AreEqual(0, record.restarts);
                 BridgeJobStore.MarkRunning(record);
-                Assert.AreEqual(1, BridgeJobStore.Get(id).attempts);
+                var after = BridgeJobStore.Get(id);
+                Assert.AreEqual(1, after.attempts);
+                Assert.AreEqual(0, after.restarts, "a step in the same domain is not a restart");
+            }
+            finally { BridgeJobStore.DeleteForTests(id); }
+        }
+
+        [Test]
+        public void MarkRunning_CountsAResumeInAnotherDomainAsARestart()
+        {
+            var id = Enqueue("attempts");
+            try
+            {
+                var record = BridgeJobStore.Get(id);
+                // Stand in for a domain reload: the record last ran elsewhere.
+                record.domainId = System.AppDomain.CurrentDomain.Id + 1;
+                BridgeJobStore.MarkRunning(record);
+                var after = BridgeJobStore.Get(id);
+                Assert.AreEqual(1, after.attempts);
+                Assert.AreEqual(1, after.restarts);
+                Assert.AreEqual(System.AppDomain.CurrentDomain.Id, after.domainId);
             }
             finally { BridgeJobStore.DeleteForTests(id); }
         }

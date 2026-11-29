@@ -10,6 +10,7 @@ namespace UnityOpenMcpBridge
     internal static class BridgeJobStore
     {
         private static readonly object Sync = new();
+        private static readonly HashSet<string> WarnedUnreadableRecords = new();
         private static DateTime _lastPruneUtc = DateTime.MinValue;
 
         private const int MaxRetainedRecords = 500;
@@ -41,6 +42,7 @@ namespace UnityOpenMcpBridge
                 createdAt = now,
                 updatedAt = now,
                 nextRunAt = now,
+                domainId = AppDomain.CurrentDomain.Id,
             };
             Save(record);
             return record;
@@ -112,6 +114,16 @@ namespace UnityOpenMcpBridge
         {
             record.status = BridgeJobStatus.Running;
             record.attempts++;
+            // A step that never reaches Apply (the handler triggered a domain
+            // reload) resumes here in a new domain. Counting those resumes is
+            // what catches a restart loop without failing a long job that
+            // legitimately ticks thousands of times in one domain.
+            var domain = AppDomain.CurrentDomain.Id;
+            if (record.domainId != domain)
+            {
+                record.domainId = domain;
+                record.restarts++;
+            }
             record.message = string.IsNullOrEmpty(record.message)
                 ? "Running"
                 : record.message;
@@ -192,9 +204,14 @@ namespace UnityOpenMcpBridge
                 var record = Read(path);
                 if (record == null)
                 {
-                    // A half-written file is unrecoverable and would otherwise
-                    // be re-parsed on every tick.
-                    try { File.Delete(path); } catch { }
+                    // Save writes to a .tmp and replaces it atomically, so an
+                    // unreadable *.json is a transient read failure (another
+                    // process holding the file) or external corruption, not a
+                    // torn write. Never delete it: this is the record's only
+                    // copy and dropping it loses the job silently.
+                    if (WarnedUnreadableRecords.Add(path))
+                        Debug.LogWarning(
+                            $"[Unity Open MCP Bridge] Unreadable job record left in place: '{path}'.");
                     continue;
                 }
                 if (!IsTerminal(record.status)) continue;
