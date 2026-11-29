@@ -1,5 +1,7 @@
 #pragma warning disable CS0618
+using System.Reflection;
 using NUnit.Framework;
+using UnityEditor;
 using UnityOpenMcpBridge.ObjectRefs;
 using UnityEngine;
 
@@ -21,12 +23,32 @@ namespace UnityOpenMcpBridge.Tests
                 Assert.That(json, Does.Contain("\"type\":\"UnityEngine.GameObject\""), "Must include type");
                 Assert.That(json, Does.Contain("\"name\":\"TestHandle_GO_Root\""), "Must include name");
                 Assert.That(json, Does.Contain("\"path\""), "GameObject must include hierarchy path");
-                Assert.That(json, Does.Contain("\"globalId\""), "Must include a reload-stable global ID");
+                // A scene object in an untitled scene has the Null global id
+                // (identifier type 0); emitting it would be an unresolvable
+                // locator, so the handle must carry it only when it is real.
+                var identifier = GlobalObjectId.GetGlobalObjectIdSlow(go).ToString();
+                var hasStableId = !identifier.StartsWith(
+                    "GlobalObjectId_V1-0-", System.StringComparison.Ordinal);
+                Assert.That(
+                    json.Contains("\"globalId\""),
+                    Is.EqualTo(hasStableId),
+                    "globalId must be present exactly when the object has one");
             }
             finally
             {
                 Object.DestroyImmediate(go);
             }
+        }
+
+        [Test]
+        public static void IsNullGlobalId_TreatsTheDefaultIdentifierAsNull()
+        {
+            // Every handle used to carry "GlobalObjectId_V1-0-..." because the
+            // null check compared an int identifierType with the string "Null".
+            var method = typeof(ObjectHandle).GetMethod(
+                "IsNullGlobalId", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.IsNotNull(method);
+            Assert.IsTrue((bool)method.Invoke(null, new object[] { default(GlobalObjectId) }));
         }
 
         [Test]

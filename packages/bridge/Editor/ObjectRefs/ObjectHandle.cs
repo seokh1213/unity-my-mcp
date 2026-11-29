@@ -200,13 +200,18 @@ namespace UnityOpenMcpBridge.ObjectRefs
         {
             try
             {
+                // identifierType is an int (0 = Null) in current Unity, so
+                // comparing its string form with "Null" never matched and every
+                // handle carried an unresolvable GlobalObjectId_V1-0-... blob.
                 var property = typeof(GlobalObjectId).GetProperty(
                     "identifierType",
                     System.Reflection.BindingFlags.Public
                     | System.Reflection.BindingFlags.NonPublic
                     | System.Reflection.BindingFlags.Instance);
                 var value = property?.GetValue(globalId);
-                return value == null || value.ToString() == "Null";
+                if (value == null) return true;
+                try { return System.Convert.ToInt64(value) == 0; }
+                catch { return value.ToString() == "Null"; }
             }
             catch
             {
