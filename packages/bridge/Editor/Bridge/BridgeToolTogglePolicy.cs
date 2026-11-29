@@ -19,7 +19,7 @@ namespace UnityOpenMcpBridge
 
         public static void SetDisabled(string toolName, bool disabled)
         {
-            if (string.IsNullOrEmpty(toolName)) return;
+            if (string.IsNullOrWhiteSpace(toolName)) return;
 
             var current = new HashSet<string>(BridgeProjectSettings.DisabledTools);
             var changed = disabled ? current.Add(toolName) : current.Remove(toolName);
@@ -61,7 +61,9 @@ namespace UnityOpenMcpBridge
             var beforeCount = current.Count;
             foreach (var name in filtered)
             {
-                if (string.IsNullOrEmpty(name)) continue;
+                // Whitespace-only ids would persist as disabled entries that no
+                // catalog row can ever match.
+                if (string.IsNullOrWhiteSpace(name)) continue;
                 if (enabled) current.Remove(name);
                 else current.Add(name);
             }

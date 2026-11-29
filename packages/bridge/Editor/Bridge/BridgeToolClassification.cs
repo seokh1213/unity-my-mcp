@@ -228,7 +228,19 @@ namespace UnityOpenMcpBridge
             "unity_open_mcp_settings_get_time",
             "unity_open_mcp_settings_set_time",
             "unity_open_mcp_settings_get_render_pipeline",
-            "unity_open_mcp_settings_set_quality_level"
+            "unity_open_mcp_settings_set_quality_level",
+            // Input System runtime members: registered by attribute, but they
+            // also route gate-free (DirectResponseTools), and that set must be a
+            // subset of this one so GET /tools and the toggle list show them.
+            "unity_open_mcp_inputsystem_input_send",
+            "unity_open_mcp_inputsystem_sequence_play",
+            "unity_open_mcp_inputsystem_sequence_cancel",
+            "unity_open_mcp_inputsystem_runtime_status",
+            "unity_open_mcp_inputsystem_record_start",
+            "unity_open_mcp_inputsystem_record_stop",
+            "unity_open_mcp_inputsystem_recordings_list",
+            "unity_open_mcp_inputsystem_replay",
+            "unity_open_mcp_inputsystem_replay_stop"
         };
 
         internal static readonly HashSet<string> DirectResponseTools = new()

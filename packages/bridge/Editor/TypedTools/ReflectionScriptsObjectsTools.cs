@@ -588,6 +588,13 @@ namespace UnityOpenMcpBridge.TypedTools
                 return ToolDispatchResult.Fail("missing_parameter",
                     "'asset_path' is required and must start with 'Assets/' and end with '.asset'.");
 
+            // Reject a non-Assets root before the shared vocabulary prefixes it:
+            // an asset must land at the path the caller named.
+            if (!assetPath.Trim().Replace('\\', '/')
+                    .StartsWith("Assets/", System.StringComparison.OrdinalIgnoreCase))
+                return ToolDispatchResult.Fail("invalid_paths",
+                    $"asset_path must start with 'Assets/': '{assetPath}'.");
+
             if (!ObjectReferenceResolver.TryNormalizeAssetPath(
                     assetPath, ".asset", out var normalized, out var pathError))
                 return ToolDispatchResult.Fail("invalid_paths", pathError);

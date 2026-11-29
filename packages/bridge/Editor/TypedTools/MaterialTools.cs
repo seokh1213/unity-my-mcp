@@ -26,6 +26,15 @@ namespace UnityOpenMcpBridge.TypedTools
                 return ToolDispatchResult.Fail("missing_parameter",
                     "'asset_path' is required and must start with 'Assets/' and end with '.mat'.");
 
+            // The resolver prefixes a bare "Materials/Foo.mat" with Assets/ for
+            // reference lookups. Asset creation must not do that: the asset would
+            // land at a path the caller never named, so a non-Assets root is
+            // rejected here before normalization.
+            var rooted = assetPath.Trim().Replace('\\', '/');
+            if (!rooted.StartsWith("Assets/", System.StringComparison.OrdinalIgnoreCase))
+                return ToolDispatchResult.Fail("invalid_paths",
+                    $"asset_path must start with 'Assets/': '{rooted}'.");
+
             if (!ObjectReferenceResolver.TryNormalizeAssetPath(
                     assetPath, ".mat", out var normalized, out var pathError))
                 return ToolDispatchResult.Fail("invalid_paths", pathError);

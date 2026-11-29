@@ -519,8 +519,8 @@ namespace UnityOpenMcpBridge.Tests
             // must carry the full sentence through "confirm.".
             StringAssert.Contains("ImportAsset", parsed.note);
             StringAssert.Contains("recompile", parsed.note);
-            StringAssert.Contains("Poll editor_status", parsed.note);
-            StringAssert.Contains("compile_check to confirm.", parsed.note);
+            StringAssert.Contains("unity_open_mcp_editor_status", parsed.note);
+            StringAssert.Contains("compile status and error count", parsed.note);
         }
 
         [Test]
@@ -538,8 +538,8 @@ namespace UnityOpenMcpBridge.Tests
             Assert.AreEqual("ok", parsed.status);
             Assert.IsFalse(string.IsNullOrEmpty(parsed.note),
                 "note must be present: " + result.Output);
-            StringAssert.Contains("Poll editor_status", parsed.note);
-            StringAssert.Contains("compile_check to confirm.", parsed.note);
+            StringAssert.Contains("unity_open_mcp_editor_status", parsed.note);
+            StringAssert.Contains("compile status and error count", parsed.note);
         }
 
         // Minimal payload shape for JsonUtility round-trip on the asmdef write

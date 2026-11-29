@@ -23,6 +23,7 @@ namespace UnityOpenMcpBridge.Tests
                 new[]
                 {
                     "animation",
+                    "inputsimulation",
                     "inputsystem",
                     "navigation",
                     "particle_system",
@@ -56,6 +57,7 @@ namespace UnityOpenMcpBridge.Tests
             {
                 "navigation",
                 "input-system",
+                "input-simulation",
                 "probuilder",
                 "particle-system",
                 "animation",
@@ -77,6 +79,7 @@ namespace UnityOpenMcpBridge.Tests
             CollectionAssert.AreEquivalent(
                 new[]
                 {
+                    "inputsimulation",
                     "inputsystem",
                     "navigation",
                     "probuilder",

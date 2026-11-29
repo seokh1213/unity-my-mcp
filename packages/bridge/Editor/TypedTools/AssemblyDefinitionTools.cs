@@ -352,6 +352,16 @@ namespace UnityOpenMcpBridge.TypedTools
                     "'asset_path' is required and must start with 'Assets/' and end with '.asmdef'.");
                 return null;
             }
+            // The shared vocabulary prefixes a bare path with Assets/ for lookups.
+            // Writing an .asmdef must not: the file would land somewhere the
+            // caller never named, so the root is required here.
+            if (!assetPath.Trim().Replace('\\', '/')
+                    .StartsWith("Assets/", System.StringComparison.OrdinalIgnoreCase))
+            {
+                error = ToolDispatchResult.Fail("invalid_paths",
+                    $"asset_path must start with 'Assets/': '{assetPath}'.");
+                return null;
+            }
             if (!ObjectReferenceResolver.TryNormalizeAssetPath(
                     assetPath, ".asmdef", out var normalized, out var message))
             {

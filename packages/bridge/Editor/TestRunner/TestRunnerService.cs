@@ -83,6 +83,9 @@ namespace UnityOpenMcpBridge.TestRunner
                 if (Array.IndexOf(SafeRunIdChars, c) < 0)
                     return false;
             }
+            // '.' is a safe run-id character, but a dot segment is not: ".."
+            // would climb out of the runner's status directory.
+            if (runId.Contains("..") || runId == ".") return false;
             return true;
         }
 
