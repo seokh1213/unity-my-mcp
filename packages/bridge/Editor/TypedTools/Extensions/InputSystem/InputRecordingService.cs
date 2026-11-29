@@ -129,7 +129,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     $"Recording '{replayRecordingId}' is already replaying.");
             if (!TryNormalizeId(recordingId, out var id, out var error)) return error;
             var path = FullPath(id);
-            if (!File.Exists(path))
+            if (!File.Exists(path) || !HasExactFileName(id))
                 return InputSystemJson.Error("input_recording_not_found",
                     $"No recording named '{id}'.");
             var normalizedMode = (mode ?? "timed").Trim().ToLowerInvariant();
@@ -196,17 +196,12 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
         {
             var trace = activeTrace;
             var id = activeRecordingId;
+            var path = FullPath(id);
             try
             {
                 trace.Disable();
                 Directory.CreateDirectory(FullDirectory());
-                trace.WriteTo(FullPath(id));
-                return InputSystemJson.Ok(
-                    "\"recordingId\":" + InputSystemJson.Esc(id)
-                    + ",\"path\":" + InputSystemJson.Esc(RelativePath(id + ".inputtrace"))
-                    + ",\"eventCount\":" + trace.eventCount
-                    + ",\"bytes\":" + new FileInfo(FullPath(id)).Length
-                    + ",\"autoStopped\":" + (autoStopped ? "true" : "false"));
+                trace.WriteTo(path);
             }
             catch (Exception exception)
             {
@@ -216,7 +211,28 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             {
                 DisposeActiveTrace();
             }
+
+            // The trace is already on disk; a failing stat must not turn that
+            // into a save failure the caller would retry (and cannot, since the
+            // trace was disposed).
+            long? bytes;
+            try { bytes = new FileInfo(path).Length; }
+            catch { bytes = null; }
+
+            return InputSystemJson.Ok(
+                "\"recordingId\":" + InputSystemJson.Esc(id)
+                + ",\"path\":" + InputSystemJson.Esc(RelativePath(id + ".inputtrace"))
+                + ",\"eventCount\":" + trace.eventCount
+                + ",\"bytes\":" + (bytes?.ToString(CultureInfo.InvariantCulture) ?? "null")
+                + ",\"autoStopped\":" + (autoStopped ? "true" : "false"));
         }
+
+        private static readonly string[] ReservedNames =
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        };
 
         private static bool TryNormalizeId(
             string requested, out string recordingId, out string error)
@@ -233,6 +249,24 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     "recording_id may contain only letters, digits, '.', '-', and '_' (max 80).");
                 return false;
             }
+            // A leading or trailing dot produces a hidden file or a name the
+            // shell and some platforms treat specially.
+            if (recordingId.StartsWith(".", StringComparison.Ordinal)
+                || recordingId.EndsWith(".", StringComparison.Ordinal))
+            {
+                error = InputSystemJson.Error("invalid_recording_id",
+                    "recording_id must not start or end with '.'.");
+                return false;
+            }
+            // Windows reserves these names with any extension: "NUL" would open
+            // the null device and the trace would be silently discarded.
+            var stem = recordingId.Split('.')[0];
+            if (ReservedNames.Contains(stem, StringComparer.OrdinalIgnoreCase))
+            {
+                error = InputSystemJson.Error("invalid_recording_id",
+                    $"recording_id '{stem}' is a reserved device name.");
+                return false;
+            }
             error = null;
             return true;
         }
@@ -240,6 +274,25 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
         private static string FullDirectory()
         {
             return Path.GetFullPath(RecordingDirectory);
+        }
+
+        // macOS and Windows filesystems match names case-insensitively, so
+        // File.Exists("FOO") would open "foo.inputtrace" and replay someone
+        // else's recording. Require the stored name to match exactly.
+        private static bool HasExactFileName(string recordingId)
+        {
+            try
+            {
+                var expected = recordingId + ".inputtrace";
+                foreach (var file in Directory.GetFiles(FullDirectory(), "*.inputtrace"))
+                    if (string.Equals(Path.GetFileName(file), expected, StringComparison.Ordinal))
+                        return true;
+            }
+            catch
+            {
+                // A missing directory is reported as "not found" by the caller.
+            }
+            return false;
         }
 
         private static string FullPath(string recordingId)

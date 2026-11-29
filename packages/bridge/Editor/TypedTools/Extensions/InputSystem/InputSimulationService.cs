@@ -52,8 +52,17 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
 
         private const int MaximumEvents = 256;
         private const double MaximumDurationSeconds = 300;
+        private const int MaximumLiveSequences = 32;
+        private const int MaximumRetainedSequences = 100;
         private static readonly List<InputDevice> CreatedDevices = new();
         private static readonly List<RuntimeSequence> Sequences = new();
+        // Controls this service moved, with the value that releases them. A
+        // timed release is itself a scheduled event, so exiting play mode would
+        // otherwise cancel the release and leave the control held.
+        private static readonly Dictionary<InputControl, string> HeldControls = new();
+        private static string LastError;
+        private static bool WasPaused;
+        private static double PausedAt;
 
         static InputSimulationService()
         {
@@ -77,7 +86,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             string sequenceId = null;
             if (holdSeconds > 0)
             {
-                sequenceId = Schedule(new[]
+                if (!TrySchedule(new[]
                 {
                     new SequenceEvent
                     {
@@ -85,7 +94,8 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                         control_path = controlPath,
                         value_json = ZeroJson(control)
                     }
-                });
+                }, out sequenceId, out code))
+                    return InputSystemJson.Error(code, "Too many input sequences are running.");
             }
 
             var sb = new StringBuilder(160);
@@ -124,7 +134,9 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             }
 
             var ordered = envelope.events.OrderBy(item => item.at_seconds).ToArray();
-            var id = Schedule(ordered);
+            if (!TrySchedule(ordered, out var id, out var scheduleError))
+                return InputSystemJson.Error(scheduleError,
+                    "Too many input sequences are running; wait or cancel one.");
             return InputSystemJson.Ok("\"sequenceId\":" + InputSystemJson.Esc(id)
                 + ",\"eventCount\":" + ordered.Length
                 + ",\"durationSeconds\":"
@@ -145,10 +157,15 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
         internal static string StatusJson()
         {
             var active = Sequences.Where(item => !item.Finished).ToArray();
-            var sb = new StringBuilder(192);
+            var sb = new StringBuilder(224);
             sb.Append("\"isPlaying\":").Append(EditorApplication.isPlaying ? "true" : "false");
             sb.Append(",\"activeSequenceCount\":").Append(active.Length);
             sb.Append(",\"createdDeviceCount\":").Append(CreatedDevices.Count);
+            sb.Append(",\"heldControlCount\":").Append(HeldControls.Count);
+            sb.Append(",\"lastError\":")
+                .Append(LastError == null ? "null" : InputSystemJson.Esc(LastError));
+            sb.Append(",\"failedSequenceCount\":")
+                .Append(Sequences.Count(item => item.Error != null));
             sb.Append(",\"sequences\":[");
             for (var index = 0; index < active.Length; index++)
             {
@@ -221,9 +238,17 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             }
         }
 
-        private static string Schedule(SequenceEvent[] events)
+        private static bool TrySchedule(
+            SequenceEvent[] events, out string id, out string error)
         {
-            var id = "seq_" + Guid.NewGuid().ToString("N");
+            id = null;
+            error = null;
+            if (Sequences.Count(item => !item.Finished) >= MaximumLiveSequences)
+            {
+                error = "input_sequence_limit";
+                return false;
+            }
+            id = "seq_" + Guid.NewGuid().ToString("N");
             Sequences.Add(new RuntimeSequence
             {
                 Id = id,
@@ -231,27 +256,57 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                 Events = events
             });
             TrimHistory();
-            return id;
+            return true;
         }
 
         private static void Update()
         {
-            if (!EditorApplication.isPlaying) return;
-            var now = EditorApplication.timeSinceStartup;
-            foreach (var sequence in Sequences.Where(item => !item.Finished).ToArray())
+            if (!EditorApplication.isPlaying)
             {
-                while (!sequence.Finished
-                    && now - sequence.StartedAt >= sequence.Events[sequence.NextIndex].at_seconds)
+                WasPaused = false;
+                return;
+            }
+
+            // Editor pause freezes the update loop, not the wall clock. Without
+            // this shift every sequence would fire all of its overdue events on
+            // resume in a single frame, collapsing press/release pairs.
+            if (EditorApplication.isPaused)
+            {
+                if (!WasPaused)
                 {
-                    var item = sequence.Events[sequence.NextIndex++];
-                    if (!TryResolveControl(item.control_path, out var control, out var code)
-                        || !TryQueue(control, item.value_json, out code))
-                    {
-                        sequence.Error = code;
-                        break;
-                    }
+                    WasPaused = true;
+                    PausedAt = EditorApplication.timeSinceStartup;
+                }
+                return;
+            }
+            if (WasPaused)
+            {
+                var shift = EditorApplication.timeSinceStartup - PausedAt;
+                foreach (var sequence in Sequences) sequence.StartedAt += shift;
+                WasPaused = false;
+            }
+
+            var now = EditorApplication.timeSinceStartup;
+            for (var index = 0; index < Sequences.Count; index++)
+            {
+                var sequence = Sequences[index];
+                if (sequence.Finished) continue;
+
+                // At most one event per editor update. Draining the backlog in
+                // one pass forces several Input System changes into the same
+                // frame, where the game only observes the last value.
+                if (now - sequence.StartedAt < sequence.Events[sequence.NextIndex].at_seconds)
+                    continue;
+
+                var item = sequence.Events[sequence.NextIndex++];
+                if (!TryResolveControl(item.control_path, out var control, out var code)
+                    || !TryQueue(control, item.value_json, out code))
+                {
+                    sequence.Error = code ?? "input_sequence_failed";
+                    LastError = sequence.Error + " at '" + item.control_path + "'";
                 }
             }
+            TrimHistory();
         }
 
         private static bool TryQueue(InputControl control, string json, out string error)
@@ -279,6 +334,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     error = "input_control_type_unsupported";
                     return false;
                 }
+                HeldControls[control] = ZeroJson(control);
                 return true;
             }
             catch
@@ -350,6 +406,18 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
 
         private static void Cleanup()
         {
+            // Release before cancelling: the zero event for a hold_seconds send
+            // lives in a scheduled sequence, and cancelling first would strand
+            // the control in its pressed state.
+            foreach (var held in HeldControls)
+            {
+                if (held.Key == null || held.Key.device?.added != true) continue;
+                TryQueue(held.Key, held.Value, out _);
+            }
+            HeldControls.Clear();
+            LastError = null;
+            WasPaused = false;
+
             foreach (var sequence in Sequences) sequence.Cancelled = true;
             foreach (var device in CreatedDevices.ToArray())
                 RemoveCreatedDevice(device);
@@ -364,7 +432,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
 
         private static void TrimHistory()
         {
-            while (Sequences.Count > 100)
+            while (Sequences.Count > MaximumRetainedSequences)
             {
                 var index = Sequences.FindIndex(item => item.Finished);
                 if (index < 0) break;
