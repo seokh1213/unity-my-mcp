@@ -56,6 +56,11 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
         private static readonly Type SubTargetType = Resolve("UnityEditor.ShaderGraph.SubTarget");
         private static readonly Type GraphEditWindowType = Resolve("UnityEditor.ShaderGraph.Drawing.MaterialGraphEditWindow");
 
+        // The asset/authoring tools (which add sub graphs and window-level
+        // save/close) need the assembly and the GraphData type by name.
+        internal static Assembly EditorAssembly => ShaderGraphAssembly;
+        internal static Type GraphDataType => GraphData;
+
         private const BindingFlags AnyInstance =
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
         private const BindingFlags AnyStatic =
@@ -667,7 +672,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
         // Load the graph exactly as ShaderGraphImporter does: a GraphData with a
         // message manager and the asset GUID, filled by MultiJson.Deserialize,
         // then OnEnable + ValidateGraph.
-        private static bool TryLoadGraphData(string assetPath, out object graphData, out string error)
+        internal static bool TryLoadGraphData(string assetPath, out object graphData, out string error)
         {
             graphData = null;
             error = null;
@@ -717,7 +722,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
         // Write the graph with the package's serializer and import it, so the
         // compiled Shader matches the file; an open window of the graph
         // reloads it.
-        private static bool WriteGraph(string assetPath, object graphData)
+        internal static bool WriteGraph(string assetPath, object graphData)
         {
             var write = FileUtilitiesType.GetMethod("WriteShaderGraphToDisk", AnyStatic);
             if (write == null) return false;
@@ -727,7 +732,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             return true;
         }
 
-        private static object FindNodeById(object graphData, string id)
+        internal static object FindNodeById(object graphData, string id)
         {
             // GetNodeFromId(string) has a generic GetNodeFromId<T>(string)
             // sibling, so pick the non-generic one explicitly.
@@ -737,10 +742,10 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             return null;
         }
 
-        private static string GetObjectId(object node)
+        internal static string GetObjectId(object node)
             => node.GetType().GetProperty("objectId", AnyInstance)?.GetValue(node) as string;
 
-        private static void SetNodePosition(object node, Vector2 pos)
+        internal static void SetNodePosition(object node, Vector2 pos)
         {
             // AbstractMaterialNode.drawState is a struct; set its position on a
             // boxed copy and assign it back.
@@ -756,7 +761,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
 
         // Patch public writable node properties of simple types (number, bool,
         // string, enum). Keys that name no such property are reported back.
-        private static void ApplyPropertyPatches(object node, string propertiesJson, List<string> ignored)
+        internal static void ApplyPropertyPatches(object node, string propertiesJson, List<string> ignored)
         {
             foreach (var kv in ParseJsonObject(propertiesJson))
             {
@@ -797,7 +802,7 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             return null;
         }
 
-        private static string ExtractNodeSlotsJson(object node)
+        internal static string ExtractNodeSlotsJson(object node)
         {
             var sb = new StringBuilder(128);
             sb.Append('[');

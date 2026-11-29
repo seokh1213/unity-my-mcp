@@ -106,9 +106,12 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             "Open a VisualEffectGraph (.vfx) asset in the VFX Graph editor " +
             "window (or focus the window already showing it) and return a " +
             "structured summary (context count, block count, exposed property " +
-            "count, property names) plus window {action, open, title}. window: " +
-            "open (default) | none (summary only, no window) | close (close the " +
-            "graph's window). Writes no asset — Gate is Off. Refuses " +
+            "count, property names) plus window {action, open, title} and " +
+            "graphModel — exact context ids, each context's current settings " +
+            "map, block ids/types, and flow edges. Read a settings map before " +
+            "writing one with vfx_context_set_property. window: open (default) " +
+            "| none (summary only, no window) | close (close the graph's " +
+            "window). Writes no asset — Gate is Off. Refuses " +
             "editor_window_unavailable in batch mode (use window none) and " +
             "graph_has_unsaved_changes when closing a window whose graph has " +
             "unsaved edits. Address the graph by asset_path ('Assets/.../*.vfx'). " +
@@ -164,11 +167,14 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             }
 
             // Structured summary: context/block counts + exposed properties,
-            // read off the public runtime VisualEffectAsset / serialized file.
+            // read off the editor graph model with a serialized-text fallback.
             VFXApi.BuildBlockSummary(asset_path,
                 out int contextCount, out int blockCount,
                 out int propertyCount, out string propertiesJson,
                 out string parseWarning);
+            var graphModelJson = "null";
+            if (VFXGraphAccess.TryLoad(asset_path, out _, out var graph, out _))
+                graphModelJson = VFXGraphAccess.BuildModelJson(graph);
 
             var sb = new StringBuilder(256);
             sb.Append("\"vfxGraph\":{");
@@ -179,7 +185,8 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             sb.Append("\"propertyCount\":").Append(propertyCount).Append(',');
             if (parseWarning != null)
                 sb.Append("\"parseWarning\":").Append(VFXJson.Esc(parseWarning)).Append(',');
-            sb.Append("\"properties\":").Append(propertiesJson ?? "[]");
+            sb.Append("\"properties\":").Append(propertiesJson ?? "[]").Append(',');
+            sb.Append("\"graphModel\":").Append(graphModelJson);
             sb.Append('}');
             return VFXJson.Ok(sb.ToString());
         }
@@ -207,12 +214,10 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             "block_selector names the target block (by type-name fragment, e.g. " +
             "'SetVelocity', 'SetColor'); property is the field name; value_json " +
             "is the new value. Mutating: runs the gate path; paths_hint is the " +
-            ".vfx asset path. Requires com.unity.visualeffectgraph. VFX Graph's " +
-            "editor graph model is internal and requires the VFX Graph window to " +
-            "be open; when it is not, the tool returns a structured " +
-            "vfx_block_edit_requires_editor_window error — open the graph in the " +
-            "VFX Graph window (unity_open_mcp_vfx_open) and retry, or edit the " +
-            "block manually.")]
+            ".vfx asset path. Requires com.unity.visualeffectgraph. This " +
+            "compatibility selector edits the first matching block; prefer " +
+            "vfx_block_set_property with the exact block_id returned by " +
+            "vfx_open for deterministic edits.")]
         public static string BlockEdit(
             string asset_path = null,
             string block_selector = null,
@@ -251,11 +256,8 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             {
                 return VFXJson.Error(error ?? "vfx_api_unavailable",
                     $"Could not patch property '{property}' on block matching " +
-                    $"'{block_selector}' in '{asset_path}'. VFX Graph's editor " +
-                    "graph model is internal and requires the VFX Graph window " +
-                    "to be open. Open the graph first " +
-                    "(unity_open_mcp_vfx_open) and retry, or edit the block " +
-                    "manually in the window.");
+                    $"'{block_selector}' in '{asset_path}'. Use vfx_open to " +
+                    "inspect exact block ids and types.");
             }
 
             var sb = new StringBuilder(180);

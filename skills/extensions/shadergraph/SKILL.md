@@ -98,7 +98,14 @@ and can raise a modal preference dialog).
    `node_not_found` / `slot_not_found`; two outputs, two inputs or a cycle
    answer `connection_rejected`.
 
-5. **Verify** — call `shader_graph_open` again to confirm the graph structure;
+5. **Edit precisely** — `node_remove`, `node_disconnect`, `node_duplicate`
+   and `node_set_property` take exact ids from `open`. Each writes the graph
+   through the same load/save path as the add/connect pair, so an open window is
+   reloaded rather than left stale, and a window with unsaved edits refuses the
+   write. Destructive edits should be followed by an immediate `open` check.
+
+6. **Save + verify** — call `shader_graph_save`, then `shader_graph_open` again
+   to confirm the graph structure;
    `unity_open_mcp_shader_get_data` on the asset path inspects the compiled
    shader properties (the runtime-facing surface — complementary, not
    overlapping with the graph tools).
@@ -138,7 +145,8 @@ and can raise a modal preference dialog).
 `shader_graph_open` lists every node, so to wire a Sub Graph asset you already
 authored, add its node by the Sub Graph's type/friendly name, then connect its
 output slot into the parent graph. Read the Sub Graph's output slot id from its
-own `open` summary first.
+own `open` summary first. `shader_graph_subgraph_create` writes a blank
+`.shadersubgraph` with a Vector4 output node when you need a new one.
 
 ## Agent-sense pairing
 
@@ -159,6 +167,12 @@ own `open` summary first.
 | `shader_graph_open` | no (writes no asset) | none | Opens / focuses (`window: open`), closes (`close`) or skips (`none`) the graph's window + structured node/edge summary. Gate = Off. |
 | `shader_graph_node_add` | yes | editor_settle | Add a node by friendly name or class name. |
 | `shader_graph_node_connect` | yes | editor_settle | Connect output slot → input slot. Idempotent. |
+| `shader_graph_node_remove` | yes | editor_settle | Remove a deletable node and its edges. |
+| `shader_graph_node_disconnect` | yes | editor_settle | Remove one exact edge. Idempotent. |
+| `shader_graph_node_duplicate` | yes | editor_settle | Clone serialized node settings and slots into a new id. |
+| `shader_graph_node_set_property` | yes | editor_settle | Apply a Unity Editor JSON property patch to one node. |
+| `shader_graph_save` / `shader_graph_close` | yes | editor_settle | Persist the graph or close its windows. |
+| `shader_graph_subgraph_create` | yes | editor_settle | Create a blank `.shadersubgraph` with a Vector4 output. |
 
 Address every graph by `asset_path` (`Assets/.../*.shadergraph`). Every
 mutating tool requires a non-empty `paths_hint` scoped to the graph asset path
