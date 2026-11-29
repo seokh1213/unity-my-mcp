@@ -1,8 +1,5 @@
 #if UNITY_OPEN_MCP_EXT_VFX
-using System;
-using System.Collections.Generic;
 using UnityEditor;
-using UnityEngine;
 
 namespace UnityOpenMcpBridge.Extensions.VFXExt
 {
@@ -13,35 +10,12 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
         {
             error = null;
             closedCount = 0;
-            if (!VFXGraphAccess.TryLoad(assetPath, out var resource, out _, out error))
-                return false;
-            try
-            {
-                if (saveFirst && !VFXGraphAccess.TrySave(assetPath, out error))
-                    return false;
-                var type = VFXGraphAccess.ResolveEditor("UnityEditor.VFX.VFXViewWindow");
-                if (type == null) return true;
-                foreach (var window in FindWindows(type, resource))
-                {
-                    ((EditorWindow)window).Close();
-                    closedCount++;
-                }
-                return true;
-            }
-            catch (Exception exception)
-            {
-                return VFXGraphAccess.Fail("vfx_close_failed", exception, out error);
-            }
-        }
-
-        private static IEnumerable<UnityEngine.Object> FindWindows(Type type, object resource)
-        {
-            foreach (var candidate in Resources.FindObjectsOfTypeAll(type))
-            {
-                var displayed = VFXGraphAccess.FindProperty(type, "displayedResource")
-                    ?.GetValue(candidate);
-                if (ReferenceEquals(displayed, resource)) yield return candidate;
-            }
+            if (!VFXGraphAccess.TryLoad(assetPath, out _, out _, out error)) return false;
+            if (saveFirst && !VFXGraphAccess.TrySave(assetPath, out error)) return false;
+            // Windows are matched by asset path, not by resource identity: the
+            // resource a window displays is not the instance TryLoad hands back,
+            // so an identity check finds no window and closes nothing.
+            return VFXApi.TryCloseWindows(assetPath, out closedCount, out error);
         }
     }
 }

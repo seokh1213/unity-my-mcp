@@ -157,17 +157,22 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             try { all = ViewWindowType.GetMethod("GetAllWindows", AnyStatic, null, Type.EmptyTypes, null)?.Invoke(null, null) as IEnumerable; }
             catch { /* fall back to the loaded windows */ }
             all ??= Resources.FindObjectsOfTypeAll(ViewWindowType);
-            var displayed = ViewWindowType.GetProperty("displayedResource", AnyInstance);
             foreach (var o in all)
             {
                 var w = o as EditorWindow;
-                if (w == null || displayed == null) continue;
-                object resource;
-                try { resource = displayed.GetValue(w); }
-                catch { continue; }
-                if (ResourcePath(resource) == assetPath) windows.Add(w);
+                if (w == null) continue;
+                if (DisplayedPath(w) == assetPath) windows.Add(w);
             }
             return windows;
+        }
+
+        // The .vfx path a window currently displays (null when none).
+        private static string DisplayedPath(object window)
+        {
+            var displayed = ViewWindowType?.GetProperty("displayedResource", AnyInstance);
+            if (displayed == null || window == null) return null;
+            try { return ResourcePath(displayed.GetValue(window)); }
+            catch { return null; }
         }
 
         // The .vfx path of a window's VisualEffectResource (null when none).
@@ -208,9 +213,21 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             }
             var before = OpenWindows(assetPath);
             reused = before.Count > 0;
+            var asset = AssetDatabase.LoadMainAssetAtPath(assetPath);
             try
             {
-                AssetDatabase.OpenAsset(AssetDatabase.LoadMainAssetAtPath(assetPath));
+                // Unity 6.6 stopped routing AssetDatabase.OpenAsset into the VFX
+                // window, so ask the package first and fall back to the generic
+                // open for older versions.
+                var opened = OpenWindowForAsset(asset);
+                if (opened == null)
+                {
+                    AssetDatabase.OpenAsset(asset);
+                }
+                else if (DisplayedPath(opened) == null)
+                {
+                    LoadAssetInto(opened, asset);
+                }
             }
             catch (Exception e)
             {
@@ -230,6 +247,43 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             window = after.Find(w => !before.Contains(w)) ?? after[0];
             window.Focus();
             return true;
+        }
+
+        // The package's own open path: GetWindow(VisualEffectAsset,
+        // createIfNeeded: true), what the asset inspector's edit button calls.
+        // It returns the window it found or created, or null when the package
+        // has no such overload.
+        private static object OpenWindowForAsset(Object asset)
+        {
+            if (ViewWindowType == null || asset == null) return null;
+            foreach (var method in ViewWindowType.GetMethods(AnyStatic))
+            {
+                if (method.Name != "GetWindow") continue;
+                var parameters = method.GetParameters();
+                if (parameters.Length != 2 || parameters[0].ParameterType != asset.GetType()
+                    || parameters[1].ParameterType != typeof(bool)) continue;
+                try { return method.Invoke(null, new object[] { asset, true }); }
+                catch { return null; }
+            }
+            return null;
+        }
+
+        // A freshly created window's displayedResource stays null until the
+        // graph is loaded into it — the inspector's edit button calls exactly
+        // this before the window shows anything.
+        private static void LoadAssetInto(object window, Object asset)
+        {
+            if (window == null || asset == null) return;
+            foreach (var method in window.GetType().GetMethods(AnyInstance))
+            {
+                if (method.Name != "LoadAsset") continue;
+                var parameters = method.GetParameters();
+                if (parameters.Length != 2
+                    || !parameters[0].ParameterType.IsInstanceOfType(asset)) continue;
+                try { method.Invoke(window, new[] { asset, null }); }
+                catch { /* the resource loads on the next frame instead */ }
+                return;
+            }
         }
 
         // Close the graph's windows. The VFX window does not ask about unsaved

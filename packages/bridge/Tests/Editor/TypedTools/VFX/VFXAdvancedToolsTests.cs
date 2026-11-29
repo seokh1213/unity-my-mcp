@@ -76,11 +76,12 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
                 ",\"context_id\":" + Json(update) +
                 ",\"block_type\":\"Gravity\""));
             var block = ReadId(blockOutput, "blockId");
-            StringAssert.Contains("vfx_property_not_found", Call(
+            AssertCode("vfx_property_not_found",
                 "unity_open_mcp_vfx_block_set_property",
                 "\"asset_path\":" + Json(graphPath) +
                 ",\"block_id\":" + Json(block) +
-                ",\"property\":\"not_a_serialized_field\",\"value_json\":\"false\""));
+                ",\"property\":\"not_a_serialized_field\",\"value_json\":\"false\"," +
+                "\"paths_hint\":[" + Json(graphPath) + "]");
             AssertOk(Call("unity_open_mcp_vfx_block_set_input",
                 "\"asset_path\":" + Json(graphPath) +
                 ",\"block_id\":" + Json(block) +
@@ -98,11 +99,12 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
             // are LoopMode enums). Accept the member name AND the ordinal, and
             // refuse an unknown setting name with a structured error rather than
             // the generic block-only "not found".
-            StringAssert.Contains("vfx_setting_not_found", Call(
+            AssertCode("vfx_setting_not_found",
                 "unity_open_mcp_vfx_context_set_property",
                 "\"asset_path\":" + Json(graphPath) +
                 ",\"context_id\":" + Json(spawn) +
-                ",\"property\":\"not_a_vfx_setting\",\"value_json\":\"1\""));
+                ",\"property\":\"not_a_vfx_setting\",\"value_json\":\"1\"," +
+                "\"paths_hint\":[" + Json(graphPath) + "]");
             AssertOk(Call("unity_open_mcp_vfx_context_set_property",
                 "\"asset_path\":" + Json(graphPath) +
                 ",\"context_id\":" + Json(spawn) +
@@ -113,7 +115,7 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
                 ",\"property\":\"loopCount\",\"value_json\":\"1\""));
 
             var summary = AssertOk(Dispatch("unity_open_mcp_vfx_open",
-                "\"asset_path\":" + Json(graphPath)));
+                "\"asset_path\":" + Json(graphPath)).Output);
             StringAssert.Contains("\"graphModel\"", summary);
             // The settings map is the read path that pairs with the write above.
             StringAssert.Contains("\"settings\":{", summary);
@@ -147,7 +149,7 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
 
         private string Call(string tool, string arguments)
         {
-            return Dispatch(tool, arguments + ",\"paths_hint\":[" + Json(graphPath) + "]");
+            return Dispatch(tool, arguments + ",\"paths_hint\":[" + Json(graphPath) + "]").Output;
         }
 
         private static string TestEdgeArgs(string source, string destination)
@@ -166,15 +168,26 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
 
         private static void AssertPaths(string tool, string arguments)
         {
-            StringAssert.Contains("paths_hint_required", Dispatch(tool, arguments));
+            AssertCode("paths_hint_required", tool, arguments);
         }
 
-        private static string Dispatch(string tool, string arguments)
+        // 1.7.x reports a tool body that carries {"error":...} as a failed
+        // dispatch, so a refusal is checked through the result and a success
+        // through its output.
+        private static ToolDispatchResult Dispatch(string tool, string arguments)
         {
             var result = BridgeToolRegistry.TryDispatch(tool, "{" + arguments + "}");
             Assert.IsNotNull(result);
             Assert.IsTrue(result.Success, result.ErrorMessage ?? result.Output);
-            return result.Output;
+            return result;
+        }
+
+        private static void AssertCode(string code, string tool, string arguments)
+        {
+            var result = BridgeToolRegistry.TryDispatch(tool, "{" + arguments + "}");
+            Assert.IsNotNull(result);
+            Assert.IsFalse(result.Success, "expected a refusal: " + code);
+            Assert.AreEqual(code, result.ErrorCode, result.ErrorMessage);
         }
 
         private static string AssertOk(string output)
