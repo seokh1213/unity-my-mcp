@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SHARED_VERSION } from "./compat.js";
@@ -189,6 +189,72 @@ test("doctor accepts an embedded package with no manifest entry", async () => {
       bridge: { reachable: false },
     });
     assert.equal(report.packages.bridge.resolvedVersion, SHARED_VERSION);
+    assert.ok(report.checks.some((check) =>
+      check.id === "bridge_package" && check.status === "pass"));
+    assert.ok(report.checks.some((check) =>
+      check.id === "package_identity" && check.status === "pass"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor sees a symlinked embedded package as a second family", async () => {
+  const root = await makeProject();
+  try {
+    // A vendored checkout linked into Packages/ is loaded by Unity, but
+    // readdir reports the link as a link, not a directory.
+    const external = join(root, "external-bridge");
+    await mkdir(external, { recursive: true });
+    await writeFile(join(external, "package.json"), JSON.stringify({
+      name: "com.alexeyperov.unity-open-mcp-bridge",
+      version: SHARED_VERSION,
+    }));
+    await symlink(
+      external,
+      join(root, "Packages/vendored-bridge"),
+      "dir",
+    );
+
+    const report = await buildDoctorReport({
+      projectPath: root,
+      port: 23456,
+      bridge: { reachable: false },
+    });
+    assert.ok(report.checks.some((check) =>
+      check.id === "package_identity" && check.status === "fail"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor resolves an embedded legacy family with no manifest entry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "seokh-uomcp-doctor-"));
+  try {
+    const packages = join(root, "Packages");
+    await mkdir(join(root, "ProjectSettings"), { recursive: true });
+    await mkdir(join(root, "Library"), { recursive: true });
+    await mkdir(packages, { recursive: true });
+    await writeFile(join(root, "ProjectSettings/ProjectVersion.txt"),
+      "m_EditorVersion: 6000.5.2f1\n");
+    await writeFile(join(packages, "manifest.json"),
+      JSON.stringify({ dependencies: {} }));
+    for (const id of [
+      "com.seokh1213.unity-open-mcp-bridge",
+      "com.seokh1213.unity-open-mcp-verify",
+    ]) {
+      await mkdir(join(packages, id), { recursive: true });
+      await writeFile(join(packages, id, "package.json"),
+        JSON.stringify({ name: id, version: SHARED_VERSION }));
+    }
+
+    const report = await buildDoctorReport({
+      projectPath: root,
+      port: 23456,
+      bridge: { reachable: false },
+    });
+    assert.equal(report.packages.bridge.id, "com.seokh1213.unity-open-mcp-bridge");
+    assert.equal(report.packages.bridge.resolvedVersion, SHARED_VERSION);
+    // package_identity and bridge_package must agree: one family, installed.
     assert.ok(report.checks.some((check) =>
       check.id === "bridge_package" && check.status === "pass"));
     assert.ok(report.checks.some((check) =>

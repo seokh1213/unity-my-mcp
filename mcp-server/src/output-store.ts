@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -94,7 +94,12 @@ export class OutputStore {
       await rm(this.dataPath(id), { force: true });
       throw error;
     }
-    await this.prune();
+    try {
+      await this.prune();
+    } catch {
+      // The capture is already durably stored; a housekeeping failure must
+      // not surface as output_capture_failed and hide the id from the agent.
+    }
     return metadata;
   }
 
@@ -191,7 +196,9 @@ export class OutputStore {
     const drop: string[] = [];
     for (let index = 0; index < metadata.length; index++) {
       const item = metadata[index]!;
-      totalBytes += item.byteLength;
+      // Metadata from an older build may lack byteLength; NaN would poison the
+      // running total and drop every entry after the first.
+      totalBytes += Number.isFinite(item.byteLength) ? item.byteLength : 0;
       if (index < MAX_OUTPUT_ENTRIES && totalBytes <= MAX_OUTPUT_TOTAL_BYTES) continue;
       drop.push(item.id);
     }
@@ -203,6 +210,29 @@ export class OutputStore {
         ]),
       ),
     );
+
+    // A crash between the two writes leaves data with no metadata, which the
+    // list above cannot see. Remove those once they are old enough that no
+    // capture can still be mid-write.
+    const withMetadata = new Set(
+      names.filter((name) => name.endsWith(".meta.json")),
+    );
+    const orphanCutoffMs = 10 * 60 * 1000;
+    await Promise.all(
+      names
+        .filter((name) => name.endsWith(".result.json"))
+        .map(async (name) => {
+          const id = name.slice(0, -".result.json".length);
+          if (withMetadata.has(`${id}.meta.json`)) return;
+          try {
+            const info = await stat(this.dataPath(id));
+            if (Date.now() - info.mtimeMs < orphanCutoffMs) return;
+            await rm(this.dataPath(id), { force: true });
+          } catch {
+            // Already gone or unreadable; the next prune retries.
+          }
+        }),
+    );
   }
 
   private async readMetadata(id: string): Promise<OutputMetadata | null> {
@@ -211,7 +241,11 @@ export class OutputStore {
       const parsed = JSON.parse(
         await readFile(this.metadataPath(id), "utf8"),
       ) as OutputMetadata;
-      return parsed.id === id && typeof parsed.tool === "string" ? parsed : null;
+      return parsed.id === id
+        && typeof parsed.tool === "string"
+        && typeof parsed.createdAt === "string"
+        ? parsed
+        : null;
     } catch {
       return null;
     }

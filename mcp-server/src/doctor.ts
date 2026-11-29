@@ -79,16 +79,16 @@ export async function buildDoctorReport(options: DoctorOptions) {
   const unityVersion = await readUnityVersion(projectPath);
   checks.push(checkUnityVersion(unityVersion));
 
+  const installed = await installedPackages(projectPath, manifest);
   const bridgePackage = await resolvePackageInfo(
     projectPath, manifest, packageLock,
-    declaredId(BRIDGE_PACKAGE_IDS, manifest));
+    declaredId(BRIDGE_PACKAGE_IDS, manifest, installed.names), installed);
   const verifyPackage = await resolvePackageInfo(
     projectPath, manifest, packageLock,
-    declaredId(VERIFY_PACKAGE_IDS, manifest));
+    declaredId(VERIFY_PACKAGE_IDS, manifest, installed.names), installed);
   checks.push(checkRequiredPackage(bridgePackage, "bridge_package"));
   checks.push(checkRequiredPackage(verifyPackage, "verify_package"));
-  checks.push(checkDuplicatePackageFamily(
-    manifest, await installedPackageNames(projectPath, manifest)));
+  checks.push(checkDuplicatePackageFamily(manifest, installed.names));
 
   checks.push(checkPackageAlignment(bridgePackage, verifyPackage));
   checks.push(checkServerAlignment(bridgePackage));
@@ -122,8 +122,17 @@ export async function buildDoctorReport(options: DoctorOptions) {
   };
 }
 
-function declaredId(ids: readonly string[], manifest: PackageManifest | null): string {
-  return ids.find((id) => manifest?.dependencies?.[id] !== undefined) ?? ids[0]!;
+function declaredId(
+  ids: readonly string[],
+  manifest: PackageManifest | null,
+  onDisk?: Set<string>,
+): string {
+  return ids.find((id) => manifest?.dependencies?.[id] !== undefined)
+    // An embedded package needs no manifest entry; use the family that is
+    // actually on disk so the required-package check agrees with
+    // package_identity instead of reporting the other family as missing.
+    ?? ids.find((id) => onDisk?.has(id))
+    ?? ids[0]!;
 }
 
 function checkDuplicatePackageFamily(
@@ -152,25 +161,37 @@ function checkDuplicatePackageFamily(
 
 // Every package that Unity will actually load: manifest entries plus embedded
 // Packages/<dir>/package.json names.
-async function installedPackageNames(
+interface InstalledPackages {
+  names: Set<string>;
+  /** package.json name (or folder name as fallback) -> package directory. */
+  paths: Map<string, string>;
+}
+
+async function installedPackages(
   projectPath: string,
   manifest: PackageManifest | null,
-): Promise<Set<string>> {
+): Promise<InstalledPackages> {
   const names = new Set(Object.keys(manifest?.dependencies ?? {}));
+  const paths = new Map<string, string>();
   try {
     const packages = resolve(projectPath, "Packages");
     for (const entry of await readdir(packages, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+      // A symlinked checkout is still a package Unity loads; readdir reports
+      // a link as a link, not a directory, so accept both.
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const directory = resolve(packages, entry.name);
       const json = await readJson<{ name?: string }>(
-        resolve(packages, entry.name, "package.json"));
+        resolve(directory, "package.json"));
       // The folder name is the fallback: a broken embedded copy without a
       // package.json name is still a second copy Unity will try to load.
-      names.add(json?.name ?? entry.name);
+      const name = json?.name ?? entry.name;
+      names.add(name);
+      if (!paths.has(name)) paths.set(name, directory);
     }
   } catch {
     // No Packages directory: the manifest set is all there is.
   }
-  return names;
+  return { names, paths };
 }
 
 async function resolvePackageInfo(
@@ -178,11 +199,17 @@ async function resolvePackageInfo(
   manifest: PackageManifest | null,
   packageLock: PackageLock | null,
   id: string,
+  installed?: InstalledPackages,
 ): Promise<PackageInfo> {
   const declared = manifest?.dependencies?.[id] ?? null;
   const candidates: string[] = [];
   const embedded = resolve(projectPath, "Packages", id);
   candidates.push(embedded);
+  // The on-disk directory may not be named after the package (a vendored copy
+  // can sit in Packages/bridge with name com.alexeyperov...); follow the name
+  // found in package.json as well.
+  const onDisk = installed?.paths.get(id);
+  if (onDisk && onDisk !== embedded) candidates.push(onDisk);
   if (declared?.startsWith("file:")) {
     const raw = declared.slice("file:".length);
     candidates.unshift(isAbsolute(raw)
@@ -201,7 +228,7 @@ async function resolvePackageInfo(
         packagePath,
         // An embedded Packages/<id> directory needs no manifest entry; Unity
         // still loads it, so it is a valid install.
-        embedded: packagePath === embedded,
+        embedded: packagePath === embedded || packagePath === onDisk,
       };
     }
   }

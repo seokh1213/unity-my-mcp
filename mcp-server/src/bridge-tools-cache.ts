@@ -23,6 +23,14 @@
 export const DEFAULT_BRIDGE_TOOLS_TTL_MS = 3_000;
 
 /**
+ * How stale a fallback inventory may be. A bridge that has been unreachable
+ * or compiling for longer than this may have changed its project-tool set
+ * (a reload removed a `[ProjectTool]`), so the stale list is no longer safe
+ * to advertise; tools/list then falls back to the built-in catalog.
+ */
+const DEFAULT_STALE_INVENTORY_MS = 30_000;
+
+/**
  * Read the bridge-tools cache TTL from the env, falling back to the default
  * when unset or unparseable. Negative / NaN / non-numeric fall back to the
  * default; an explicit `0` disables caching (every call hits the network),
@@ -98,12 +106,20 @@ export class BridgeToolsCache {
   }
 
   /**
-   * The last inventory seen, regardless of age. A failed refetch during a
+   * The last inventory seen within `maxAgeMs`. A failed refetch during a
    * compile or a busy main thread must not hide the project-defined tool
-   * surface for the whole TTL when a slightly stale list will do.
+   * surface for the whole TTL when a slightly stale list will do. Beyond that
+   * window the list may predate a reload that removed a tool, so it is dropped
+   * rather than advertised indefinitely while every refetch keeps failing.
    */
-  lastKnown(): BridgeToolsInventory | null {
-    return this.entry?.inventory ?? null;
+  lastKnown(
+    maxAgeMs: number = DEFAULT_STALE_INVENTORY_MS,
+  ): BridgeToolsInventory | null {
+    const e = this.entry;
+    if (e === null) return null;
+    if (maxAgeMs <= 0) return null;
+    if (Date.now() - e.asOfMs > maxAgeMs) return null;
+    return e.inventory;
   }
 
   /** True when a recent fetch failed and the TTL has not elapsed yet. */

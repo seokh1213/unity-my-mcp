@@ -141,4 +141,9 @@ test("BridgeToolsCache keeps the last inventory past the TTL for a stale fallbac
   const stale = cache.lastKnown();
   assert.ok(stale, "the last inventory survives expiry");
   assert.deepEqual(Array.from(stale!.tools), ["stale.tool"]);
+  assert.equal(
+    cache.lastKnown(1),
+    null,
+    "the stale fallback itself expires so a long outage cannot advertise a removed tool",
+  );
 });
