@@ -26,6 +26,19 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 ["mesh output"] = "VFXMeshOutput",
                 ["static mesh output"] = "VFXStaticMeshOutput",
                 ["cube output"] = "VFXBasicCubeOutput",
+                // The menu names for particle outputs: "Output Particle Quad"
+                // is VFXPlanarPrimitiveOutput, the Shader Graph variant is
+                // VFXComposedParticleOutput.
+                ["quad output"] = "VFXPlanarPrimitiveOutput",
+                ["output particle quad"] = "VFXPlanarPrimitiveOutput",
+                ["particle quad output"] = "VFXPlanarPrimitiveOutput",
+                ["planar output"] = "VFXPlanarPrimitiveOutput",
+                ["output particle shader graph quad"] = "VFXComposedParticleOutput",
+                ["shader graph quad output"] = "VFXComposedParticleOutput",
+                ["shader graph output"] = "VFXComposedParticleOutput",
+                ["quad strip output"] = "VFXQuadStripOutput",
+                ["line strip output"] = "VFXLineStripOutput",
+                ["decal output"] = "VFXDecalOutput",
             };
 
         internal static bool TryAdd(
@@ -41,15 +54,21 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             if (type == null) return VFXGraphAccess.Fail("vfx_context_type_not_found", out error);
             try
             {
-                var context = VFXGraphAccess.CreateModel(type);
-                if (context == null)
-                    return VFXGraphAccess.Fail("vfx_context_create_failed", out error);
-                SetPosition(context, position);
-                if (!string.IsNullOrWhiteSpace(label)) SetProperty(context, "label", label);
-                AddChild(graph, context);
-                if (!VFXGraphAccess.TrySave(assetPath, resource, graph, out error))
-                    return false;
-                contextId = VFXGraphAccess.GetModelId(context);
+                if (!AddAndSave(assetPath, ref resource, ref graph, type, position,
+                    label, out error, out contextId)) return false;
+                // One retry when the save did not reach the asset (a freshly
+                // created graph can still be importing on the first write).
+                if (!VFXGraphAccess.IsPersisted(
+                    assetPath, contextId, VFXGraphAccess.ContextType))
+                {
+                    if (!VFXGraphAccess.TryLoad(assetPath, out resource, out graph, out error))
+                        return false;
+                    if (!AddAndSave(assetPath, ref resource, ref graph, type, position,
+                        label, out error, out contextId)) return false;
+                }
+                if (!VFXGraphAccess.IsPersisted(
+                    assetPath, contextId, VFXGraphAccess.ContextType))
+                    return VFXGraphAccess.Fail("vfx_context_not_persisted", out error);
                 resolvedType = type.FullName;
                 return true;
             }
@@ -57,6 +76,23 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             {
                 return VFXGraphAccess.Fail("vfx_context_add_failed", exception, out error);
             }
+        }
+
+        private static bool AddAndSave(
+            string assetPath, ref object resource, ref object graph, Type type,
+            string position, string label, out string error, out string contextId)
+        {
+            contextId = null;
+            var context = VFXGraphAccess.CreateModel(type);
+            if (context == null)
+                return VFXGraphAccess.Fail("vfx_context_create_failed", out error);
+            SetPosition(context, position);
+            if (!string.IsNullOrWhiteSpace(label)) SetProperty(context, "label", label);
+            AddChild(graph, context);
+            if (!VFXGraphAccess.TrySave(assetPath, resource, graph, out error))
+                return false;
+            contextId = VFXGraphAccess.GetModelId(context);
+            return true;
         }
 
         internal static bool TryRemove(

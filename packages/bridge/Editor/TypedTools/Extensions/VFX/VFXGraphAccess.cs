@@ -45,7 +45,12 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 if (create.Invoke(null, new object[] { assetPath }) == null)
                     return Fail("vfx_create_failed", out error);
                 AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
-                return TryLoad(assetPath, out _, out _, out error);
+                if (!TryLoad(assetPath, out var resource, out var graph, out error))
+                    return false;
+                // The first write to a brand-new asset is dropped while the
+                // resource has no serialized graph yet; one save here makes
+                // every later add persist.
+                return TrySave(assetPath, resource, graph, out error);
             }
             catch (Exception exception)
             {
@@ -121,6 +126,19 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             if (!TryLoad(assetPath, out var resource, out var graph, out error))
                 return false;
             return TrySave(assetPath, resource, graph, out error);
+        }
+
+        // A save only counts once the asset agrees. Adding to a graph whose
+        // resource is still importing writes a stale snapshot, leaving the new
+        // context or block out of the .vfx — and such a model carries a
+        // transient "entity:<id>" instead of an asset-local file id, which is
+        // itself the tell that nothing was serialized.
+        internal static bool IsPersisted(string assetPath, string modelId, Type modelType)
+        {
+            if (string.IsNullOrEmpty(modelId)
+                || modelId.StartsWith("entity:", StringComparison.Ordinal)) return false;
+            return TryLoad(assetPath, out _, out var graph, out _)
+                && FindModel(graph, modelId, modelType) != null;
         }
 
         internal static object FindModel(object graph, string modelId, Type expectedType)

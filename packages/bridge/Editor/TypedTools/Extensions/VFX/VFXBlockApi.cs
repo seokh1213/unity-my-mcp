@@ -26,12 +26,23 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             if (type == null) return VFXGraphAccess.Fail("vfx_block_type_not_found", out error);
             try
             {
-                var block = VFXGraphAccess.CreateModel(type);
-                if (block == null) return VFXGraphAccess.Fail("vfx_block_create_failed", out error);
-                AddChild(context, block, index);
-                if (!VFXGraphAccess.TrySave(assetPath, resource, graph, out error))
-                    return false;
-                blockId = VFXGraphAccess.GetModelId(block);
+                if (!AddAndSave(assetPath, ref resource, ref graph, context, type, index,
+                    out error, out blockId)) return false;
+                if (!VFXGraphAccess.IsPersisted(
+                    assetPath, blockId, VFXGraphAccess.BlockType))
+                {
+                    if (!VFXGraphAccess.TryLoad(assetPath, out resource, out graph, out error))
+                        return false;
+                    context = VFXGraphAccess.FindModel(
+                        graph, contextId, VFXGraphAccess.ContextType);
+                    if (context == null)
+                        return VFXGraphAccess.Fail("vfx_context_not_found", out error);
+                    if (!AddAndSave(assetPath, ref resource, ref graph, context, type, index,
+                        out error, out blockId)) return false;
+                }
+                if (!VFXGraphAccess.IsPersisted(
+                    assetPath, blockId, VFXGraphAccess.BlockType))
+                    return VFXGraphAccess.Fail("vfx_block_not_persisted", out error);
                 resolvedType = type.FullName;
                 return true;
             }
@@ -39,6 +50,20 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             {
                 return VFXGraphAccess.Fail("vfx_block_add_failed", exception, out error);
             }
+        }
+
+        private static bool AddAndSave(
+            string assetPath, ref object resource, ref object graph, object context,
+            Type type, int index, out string error, out string blockId)
+        {
+            blockId = null;
+            var block = VFXGraphAccess.CreateModel(type);
+            if (block == null) return VFXGraphAccess.Fail("vfx_block_create_failed", out error);
+            AddChild(context, block, index);
+            if (!VFXGraphAccess.TrySave(assetPath, resource, graph, out error))
+                return false;
+            blockId = VFXGraphAccess.GetModelId(block);
+            return true;
         }
 
         internal static bool TryRemove(
