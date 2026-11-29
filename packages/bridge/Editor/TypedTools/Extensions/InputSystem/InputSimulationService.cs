@@ -326,8 +326,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     ReleaseOwned(sequence);
                     continue;
                 }
-                if (!IsZeroValue(control, item.value_json))
-                    sequence.Owned.Add(control);
+                sequence.Owned.Add(control);
             }
             TrimHistory();
         }
@@ -357,37 +356,13 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     error = "input_control_type_unsupported";
                     return false;
                 }
-                // Track only controls that are actually held. Recording the
-                // zero value too made heldControlCount grow to every control
-                // ever touched and re-queued zeros that were already released.
-                if (IsZero(value)) HeldControls.Remove(control);
-                else HeldControls[control] = ZeroJson(control);
+                HeldControls[control] = ZeroJson(control);
                 return true;
             }
             catch
             {
                 error = "input_event_queue_failed";
                 return false;
-            }
-        }
-
-        private static bool IsZeroValue(InputControl control, string json)
-        {
-            return TryParseValue(control, json, out var value) && IsZero(value);
-        }
-
-        private static bool IsZero(object value)
-        {
-            switch (value)
-            {
-                case float number: return number == 0f;
-                case int integer: return integer == 0;
-                case Vector2 vector2: return vector2 == Vector2.zero;
-                case Vector3 vector3: return vector3 == Vector3.zero;
-                case Quaternion quaternion:
-                    return quaternion.x == 0f && quaternion.y == 0f
-                        && quaternion.z == 0f && quaternion.w == 0f;
-                default: return false;
             }
         }
 
@@ -470,8 +445,8 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
         {
             // Release before cancelling: the zero event for a hold_seconds send
             // lives in a scheduled sequence, and cancelling first would strand
-            // the control in its pressed state. Iterate a copy: queueing the
-            // zero value removes the entry from the dictionary.
+            // the control in its pressed state. Iterate a copy so queueing
+            // never mutates the collection mid-loop.
             var held = HeldControls.ToArray();
             HeldControls.Clear();
             foreach (var item in held)

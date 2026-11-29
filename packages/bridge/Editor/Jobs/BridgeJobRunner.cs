@@ -7,10 +7,6 @@ namespace UnityOpenMcpBridge
 {
     internal static class BridgeJobRunner
     {
-        // Counts resumes across a domain reload, not steps. A normal job can
-        // tick tens of thousands of times inside one domain; a handler that
-        // reloads the domain on every step reaches this cap quickly.
-        private const int MaximumRestarts = 50;
         private static double _nextPollAt;
 
         [InitializeOnLoadMethod]
@@ -35,13 +31,6 @@ namespace UnityOpenMcpBridge
                 // Retrying forever hides a job whose handler no longer exists.
                 BridgeJobStore.Apply(record, BridgeJobStepResult.Fail(
                     "unknown_job_kind: no [BridgeJobHandler] for '" + record.kind + "'."));
-                return;
-            }
-            if (record.restarts >= MaximumRestarts)
-            {
-                BridgeJobStore.Apply(record, BridgeJobStepResult.Fail(
-                    "job_restart_limit: the job resumed across " + record.restarts
-                    + " domain reloads without finishing."));
                 return;
             }
 

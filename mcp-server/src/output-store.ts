@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
@@ -209,29 +209,6 @@ export class OutputStore {
           rm(this.metadataPath(id), { force: true }),
         ]),
       ),
-    );
-
-    // A crash between the two writes leaves data with no metadata, which the
-    // list above cannot see. Remove those once they are old enough that no
-    // capture can still be mid-write.
-    const withMetadata = new Set(
-      names.filter((name) => name.endsWith(".meta.json")),
-    );
-    const orphanCutoffMs = 10 * 60 * 1000;
-    await Promise.all(
-      names
-        .filter((name) => name.endsWith(".result.json"))
-        .map(async (name) => {
-          const id = name.slice(0, -".result.json".length);
-          if (withMetadata.has(`${id}.meta.json`)) return;
-          try {
-            const info = await stat(this.dataPath(id));
-            if (Date.now() - info.mtimeMs < orphanCutoffMs) return;
-            await rm(this.dataPath(id), { force: true });
-          } catch {
-            // Already gone or unreadable; the next prune retries.
-          }
-        }),
     );
   }
 

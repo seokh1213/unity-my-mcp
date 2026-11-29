@@ -91,11 +91,6 @@ namespace UnityOpenMcpBridge
         public string updatedAt;
         public string nextRunAt;
         public int attempts;
-        // Domain that last ran this job, and how many times it resumed in a
-        // different domain. A reload inside every step (new domain each tick)
-        // is the restart loop the runner caps; a long job in one domain is not.
-        public int domainId;
-        public int restarts;
     }
 
     public static class BridgeJobs

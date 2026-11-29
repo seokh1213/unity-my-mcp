@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -93,48 +93,6 @@ test("output store keeps the newest entries within its retention budget", async 
     assert.equal(listed.length, 100);
     assert.equal(await store.read(ids[0]!), null, "oldest entry should be pruned");
     assert.ok(await store.read(ids[ids.length - 1]!), "newest entry must survive");
-  } finally {
-    await rm(projectPath, { recursive: true, force: true });
-  }
-});
-
-test("output store prunes a stale data-only file left by a crash", async () => {
-  const projectPath = await mkdtemp(join(tmpdir(), "mcp-output-store-"));
-  try {
-    const store = new OutputStore(projectPath);
-    await store.write("unity_open_mcp_read_asset", {}, RESULT);
-    const directory = join(projectPath, "Library/SeokhUnityOpenMCP/Outputs");
-    const orphan = join(
-      directory,
-      "11111111-2222-3333-4444-555555555555.result.json",
-    );
-    await writeFile(orphan, "{}");
-    // Backdate it past the in-flight window.
-    const oldSeconds = (Date.now() - 60 * 60 * 1000) / 1000;
-    await utimes(orphan, oldSeconds, oldSeconds);
-
-    // The next capture runs prune.
-    await store.write("unity_open_mcp_read_asset", {}, RESULT);
-    await assert.rejects(readFile(orphan, "utf8"), /ENOENT/);
-  } finally {
-    await rm(projectPath, { recursive: true, force: true });
-  }
-});
-
-test("output store leaves a fresh data-only file alone (write in flight)", async () => {
-  const projectPath = await mkdtemp(join(tmpdir(), "mcp-output-store-"));
-  try {
-    const store = new OutputStore(projectPath);
-    await store.write("unity_open_mcp_read_asset", {}, RESULT);
-    const directory = join(projectPath, "Library/SeokhUnityOpenMCP/Outputs");
-    const inFlight = join(
-      directory,
-      "66666666-7777-8888-9999-000000000000.result.json",
-    );
-    await writeFile(inFlight, "{}");
-
-    await store.write("unity_open_mcp_read_asset", {}, RESULT);
-    assert.equal((await readFile(inFlight, "utf8")), "{}");
   } finally {
     await rm(projectPath, { recursive: true, force: true });
   }

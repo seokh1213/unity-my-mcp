@@ -42,7 +42,6 @@ namespace UnityOpenMcpBridge
                 createdAt = now,
                 updatedAt = now,
                 nextRunAt = now,
-                domainId = AppDomain.CurrentDomain.Id,
             };
             Save(record);
             return record;
@@ -114,16 +113,6 @@ namespace UnityOpenMcpBridge
         {
             record.status = BridgeJobStatus.Running;
             record.attempts++;
-            // A step that never reaches Apply (the handler triggered a domain
-            // reload) resumes here in a new domain. Counting those resumes is
-            // what catches a restart loop without failing a long job that
-            // legitimately ticks thousands of times in one domain.
-            var domain = AppDomain.CurrentDomain.Id;
-            if (record.domainId != domain)
-            {
-                record.domainId = domain;
-                record.restarts++;
-            }
             record.message = string.IsNullOrEmpty(record.message)
                 ? "Running"
                 : record.message;
