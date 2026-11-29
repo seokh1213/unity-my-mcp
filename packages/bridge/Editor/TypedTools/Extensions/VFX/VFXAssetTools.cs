@@ -82,8 +82,17 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                     "This VFX Graph mutation requires paths_hint with the .vfx asset path.");
             if (string.IsNullOrWhiteSpace(assetPath))
                 return VFXJson.Error("missing_parameter", "'asset_path' is required.");
-            return assetPath.EndsWith(".vfx") ? null : VFXJson.Error(
-                "invalid_parameter", "asset_path must end with .vfx.");
+
+            // The package's CreateNew writes the raw string straight to disk, so
+            // a relative or absolute path here would create a file outside the
+            // project. Normalize and require the exact Assets/ root first.
+            if (!ObjectRefs.AssetWritePath.TryNormalize(
+                    assetPath, ".vfx", out var normalized, out var pathError))
+                return VFXJson.Error("invalid_paths", pathError);
+            if (!ObjectRefs.AssetWritePath.ScopeCovers(pathsHint, normalized))
+                return VFXJson.Error("paths_hint_mismatch",
+                    $"paths_hint must cover the mutated asset '{normalized}'.");
+            return null;
         }
 
         internal static string Required(string value, string parameter)

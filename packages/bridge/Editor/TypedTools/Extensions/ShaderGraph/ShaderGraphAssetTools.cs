@@ -80,6 +80,12 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             if (!subgraph_path.EndsWith(".shadersubgraph"))
                 return ShaderGraphJson.Error("invalid_parameter",
                     "subgraph_path must end with .shadersubgraph.");
+            if (!ObjectRefs.AssetWritePath.TryNormalize(
+                    subgraph_path, ".shadersubgraph", out var normalizedPath, out var pathError))
+                return ShaderGraphJson.Error("invalid_paths", pathError);
+            if (!ObjectRefs.AssetWritePath.ScopeCovers(paths_hint, normalizedPath))
+                return ShaderGraphJson.Error("paths_hint_mismatch",
+                    $"paths_hint must cover the new asset '{normalizedPath}'.");
             if (AssetDatabase.LoadAssetAtPath<Object>(subgraph_path) != null)
                 return ShaderGraphJson.Error("already_exists",
                     $"An asset already exists at '{subgraph_path}'.");
@@ -87,6 +93,12 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
             if (!ShaderGraphEditApi.TryCreateSubGraph(subgraph_path, out var error))
                 return Failure(error, $"Could not create '{subgraph_path}'.");
             AssetDatabase.ImportAsset(subgraph_path);
+            if (AssetDatabase.LoadAssetAtPath<Object>(subgraph_path) == null)
+            {
+                try { System.IO.File.Delete(subgraph_path); } catch { }
+                return Failure("shadergraph_import_failed",
+                    $"Created '{subgraph_path}' but Unity did not import it.");
+            }
             return ShaderGraphJson.Ok(
                 "\"shaderSubGraph\":{\"created\":true,\"assetPath\":"
                 + ShaderGraphJson.Esc(subgraph_path) + "}");
@@ -100,10 +112,23 @@ namespace UnityOpenMcpBridge.Extensions.ShaderGraphExt
                     "This Shader Graph mutation requires paths_hint with the graph asset path.");
             if (string.IsNullOrEmpty(assetPath))
                 return ShaderGraphJson.Error("missing_parameter", "'asset_path' is required.");
-            var valid = assetPath.EndsWith(".shadergraph")
-                || (allowSubGraph && assetPath.EndsWith(".shadersubgraph"));
-            return valid ? null : ShaderGraphJson.Error(
-                "invalid_parameter", "asset_path has an unsupported graph extension.");
+
+            var extension = assetPath.EndsWith(".shadergraph")
+                ? ".shadergraph"
+                : allowSubGraph && assetPath.EndsWith(".shadersubgraph")
+                    ? ".shadersubgraph"
+                    : null;
+            if (extension == null)
+                return ShaderGraphJson.Error(
+                    "invalid_parameter", "asset_path has an unsupported graph extension.");
+
+            if (!ObjectRefs.AssetWritePath.TryNormalize(
+                    assetPath, extension, out var normalized, out var pathError))
+                return ShaderGraphJson.Error("invalid_paths", pathError);
+            if (!ObjectRefs.AssetWritePath.ScopeCovers(pathsHint, normalized))
+                return ShaderGraphJson.Error("paths_hint_mismatch",
+                    $"paths_hint must cover the mutated asset '{normalized}'.");
+            return null;
         }
 
         private static string Failure(string code, string message)

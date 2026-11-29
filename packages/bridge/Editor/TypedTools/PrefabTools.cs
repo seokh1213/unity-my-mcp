@@ -127,7 +127,7 @@ namespace UnityOpenMcpBridge.TypedTools
             if (string.IsNullOrWhiteSpace(prefabAssetPath))
                 return ToolDispatchResult.Fail("missing_parameter", "'prefab_asset_path' is required.");
 
-            if (!ObjectReferenceResolver.TryNormalizeAssetPath(
+            if (!ObjectRefs.AssetWritePath.TryNormalize(
                     prefabAssetPath, ".prefab", out var normalized, out var pathError))
                 return ToolDispatchResult.Fail("invalid_paths", pathError);
 
