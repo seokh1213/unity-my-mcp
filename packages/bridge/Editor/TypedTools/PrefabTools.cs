@@ -141,6 +141,17 @@ namespace UnityOpenMcpBridge.TypedTools
             var sourceGo = source.GameObject;
             var sourcePath = TypedTargets.HierarchyPath(sourceGo);
 
+            // The gate validates whatever paths_hint names. Saving outside that
+            // scope would let it check one part of the project while the write
+            // lands in another, which is the whole point of the guard.
+            var pathsHint = JsonBody.GetStringArray(body, "paths_hint");
+            if (pathsHint == null || pathsHint.Length == 0)
+                return ToolDispatchResult.Fail("paths_hint_required",
+                    "prefab_create requires paths_hint with the new .prefab path.");
+            if (!ObjectRefs.AssetWritePath.ScopeCovers(pathsHint, normalized))
+                return ToolDispatchResult.Fail("paths_hint_mismatch",
+                    $"paths_hint must cover the new prefab '{normalized}'.");
+
             // Ensure intermediate folders.
             var lastSlash = normalized.LastIndexOf('/');
             if (lastSlash > 0)

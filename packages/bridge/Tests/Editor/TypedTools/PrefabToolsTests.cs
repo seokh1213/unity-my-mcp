@@ -106,6 +106,31 @@ namespace UnityOpenMcpBridge.Tests
         }
 
         [Test]
+        public void Create_PathsHintOutsideTheAsset_ReturnsPathsHintMismatch()
+        {
+            // The gate validates whatever paths_hint names, so a scope that does
+            // not contain the new prefab would validate the wrong part of the
+            // project. Refuse before writing.
+            var source = new GameObject("__MCPTest_PrefabCreateScope");
+            try
+            {
+                var result = PrefabTools.Create(
+                    "{\"name\":\"__MCPTest_PrefabCreateScope\","
+                    + "\"prefab_asset_path\":\"Assets/__MCPTest_PrefabScope.prefab\","
+                    + "\"paths_hint\":[\"Assets/SomewhereElse\"]}");
+                Assert.IsFalse(result.Success);
+                Assert.AreEqual("paths_hint_mismatch", result.ErrorCode);
+                Assert.IsNull(
+                    AssetDatabase.LoadAssetAtPath<GameObject>("Assets/__MCPTest_PrefabScope.prefab"),
+                    "nothing may be written outside the declared scope");
+            }
+            finally
+            {
+                Object.DestroyImmediate(source);
+            }
+        }
+
+        [Test]
         public void Open_MissingPath_ReturnsMissingParameter()
         {
             var result = PrefabTools.Open("{}");
