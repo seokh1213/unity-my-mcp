@@ -108,6 +108,12 @@ test("doctor detects two package-ID families installed at once", async () => {
 test("doctor resolves the upstream package IDs", async () => {
   const root = await makeProject();
   try {
+    // Drop the old-ID embedded copies: Unity would load them alongside the
+    // upstream install and the doctor now sees that as two families.
+    await rm(join(root, "Packages/com.seokh1213.unity-open-mcp-bridge"),
+      { recursive: true, force: true });
+    await rm(join(root, "Packages/com.seokh1213.unity-open-mcp-verify"),
+      { recursive: true, force: true });
     const manifestPath = join(root, "Packages/manifest.json");
     await writeFile(manifestPath, JSON.stringify({
       dependencies: {
@@ -124,6 +130,67 @@ test("doctor resolves the upstream package IDs", async () => {
     });
     assert.equal(report.packages.bridge.id, "com.alexeyperov.unity-open-mcp-bridge");
     assert.equal(report.packages.verify.id, "com.alexeyperov.unity-open-mcp-verify");
+    assert.ok(report.checks.some((check) =>
+      check.id === "package_identity" && check.status === "pass"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor detects an embedded second package family", async () => {
+  const root = await makeProject();
+  try {
+    // Keep the old-ID copies in Packages/ (Unity loads them without a
+    // manifest entry) and declare only the upstream family.
+    const manifestPath = join(root, "Packages/manifest.json");
+    await writeFile(manifestPath, JSON.stringify({
+      dependencies: {
+        "com.alexeyperov.unity-open-mcp-bridge":
+          "file:com.seokh1213.unity-open-mcp-bridge",
+        "com.alexeyperov.unity-open-mcp-verify":
+          "file:com.seokh1213.unity-open-mcp-verify",
+      },
+    }));
+    const report = await buildDoctorReport({
+      projectPath: root,
+      port: 23456,
+      bridge: { reachable: false },
+    });
+    assert.ok(report.checks.some((check) =>
+      check.id === "package_identity" && check.status === "fail"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor accepts an embedded package with no manifest entry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "seokh-uomcp-doctor-"));
+  try {
+    const packages = join(root, "Packages");
+    await mkdir(join(root, "ProjectSettings"), { recursive: true });
+    await mkdir(join(root, "Library"), { recursive: true });
+    await mkdir(packages, { recursive: true });
+    await writeFile(join(root, "ProjectSettings/ProjectVersion.txt"),
+      "m_EditorVersion: 6000.5.2f1\n");
+    await writeFile(join(packages, "manifest.json"),
+      JSON.stringify({ dependencies: {} }));
+    for (const id of [
+      "com.alexeyperov.unity-open-mcp-bridge",
+      "com.alexeyperov.unity-open-mcp-verify",
+    ]) {
+      await mkdir(join(packages, id), { recursive: true });
+      await writeFile(join(packages, id, "package.json"),
+        JSON.stringify({ name: id, version: SHARED_VERSION }));
+    }
+
+    const report = await buildDoctorReport({
+      projectPath: root,
+      port: 23456,
+      bridge: { reachable: false },
+    });
+    assert.equal(report.packages.bridge.resolvedVersion, SHARED_VERSION);
+    assert.ok(report.checks.some((check) =>
+      check.id === "bridge_package" && check.status === "pass"));
     assert.ok(report.checks.some((check) =>
       check.id === "package_identity" && check.status === "pass"));
   } finally {

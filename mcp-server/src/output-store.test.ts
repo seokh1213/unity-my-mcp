@@ -58,3 +58,42 @@ test("output store rejects path-shaped ids", async () => {
     await rm(projectPath, { recursive: true, force: true });
   }
 });
+
+test("output store deletes an orphaned data file with no metadata", async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), "mcp-output-store-"));
+  try {
+    const store = new OutputStore(projectPath);
+    const metadata = await store.write("unity_open_mcp_read_asset", {}, RESULT);
+    // Simulate a crash between the data write and the metadata write by
+    // removing the metadata file afterwards.
+    const metadataPath = join(
+      projectPath,
+      "Library/SeokhUnityOpenMCP/Outputs",
+      `${metadata.id}.meta.json`,
+    );
+    await rm(metadataPath, { force: true });
+
+    assert.equal(await store.list().then((items) => items.length), 0);
+    assert.equal(await store.delete(metadata.id), true);
+    assert.equal(await store.delete(metadata.id), false);
+  } finally {
+    await rm(projectPath, { recursive: true, force: true });
+  }
+});
+
+test("output store keeps the newest entries within its retention budget", async () => {
+  const projectPath = await mkdtemp(join(tmpdir(), "mcp-output-store-"));
+  try {
+    const store = new OutputStore(projectPath);
+    const ids: string[] = [];
+    for (let index = 0; index < 205; index++) {
+      ids.push((await store.write("unity_open_mcp_read_asset", { index }, RESULT)).id);
+    }
+    const listed = await store.list(100);
+    assert.equal(listed.length, 100);
+    assert.equal(await store.read(ids[0]!), null, "oldest entry should be pruned");
+    assert.ok(await store.read(ids[ids.length - 1]!), "newest entry must survive");
+  } finally {
+    await rm(projectPath, { recursive: true, force: true });
+  }
+});

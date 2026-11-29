@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, readdir } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { checkBridgeCompat, SHARED_VERSION } from "./compat.js";
@@ -46,6 +46,7 @@ interface PackageInfo {
   declared: string | null;
   resolvedVersion: string | null;
   packagePath: string | null;
+  embedded: boolean;
 }
 
 interface PackageManifest {
@@ -86,7 +87,8 @@ export async function buildDoctorReport(options: DoctorOptions) {
     declaredId(VERIFY_PACKAGE_IDS, manifest));
   checks.push(checkRequiredPackage(bridgePackage, "bridge_package"));
   checks.push(checkRequiredPackage(verifyPackage, "verify_package"));
-  checks.push(checkDuplicatePackageFamily(manifest));
+  checks.push(checkDuplicatePackageFamily(
+    manifest, await installedPackageNames(projectPath, manifest)));
 
   checks.push(checkPackageAlignment(bridgePackage, verifyPackage));
   checks.push(checkServerAlignment(bridgePackage));
@@ -124,10 +126,18 @@ function declaredId(ids: readonly string[], manifest: PackageManifest | null): s
   return ids.find((id) => manifest?.dependencies?.[id] !== undefined) ?? ids[0]!;
 }
 
-function checkDuplicatePackageFamily(manifest: PackageManifest | null): DoctorCheck {
+function checkDuplicatePackageFamily(
+  manifest: PackageManifest | null,
+  onDisk: Set<string>,
+): DoctorCheck {
   const duplicated: string[] = [];
   for (const family of [BRIDGE_PACKAGE_IDS, VERIFY_PACKAGE_IDS]) {
-    const installed = family.filter((id) => manifest?.dependencies?.[id] !== undefined);
+    // Unity loads Packages/<id>/ as an embedded package without any manifest
+    // entry, so the installed set must include what is on disk or a vendored
+    // second copy stays invisible.
+    const installed = family.filter(
+      (id) => manifest?.dependencies?.[id] !== undefined || onDisk.has(id),
+    );
     if (installed.length > 1) duplicated.push(installed.join(" + "));
   }
   return duplicated.length === 0
@@ -138,6 +148,29 @@ function checkDuplicatePackageFamily(manifest: PackageManifest | null): DoctorCh
       "Keep one family (the upstream com.alexeyperov.* IDs) and remove the other; " +
         "both define the same tools.",
     );
+}
+
+// Every package that Unity will actually load: manifest entries plus embedded
+// Packages/<dir>/package.json names.
+async function installedPackageNames(
+  projectPath: string,
+  manifest: PackageManifest | null,
+): Promise<Set<string>> {
+  const names = new Set(Object.keys(manifest?.dependencies ?? {}));
+  try {
+    const packages = resolve(projectPath, "Packages");
+    for (const entry of await readdir(packages, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const json = await readJson<{ name?: string }>(
+        resolve(packages, entry.name, "package.json"));
+      // The folder name is the fallback: a broken embedded copy without a
+      // package.json name is still a second copy Unity will try to load.
+      names.add(json?.name ?? entry.name);
+    }
+  } catch {
+    // No Packages directory: the manifest set is all there is.
+  }
+  return names;
 }
 
 async function resolvePackageInfo(
@@ -161,7 +194,15 @@ async function resolvePackageInfo(
     const packageJson = await readJson<{ version?: string }>(
       resolve(packagePath, "package.json"));
     if (packageJson?.version) {
-      return { id, declared, resolvedVersion: packageJson.version, packagePath };
+      return {
+        id,
+        declared,
+        resolvedVersion: packageJson.version,
+        packagePath,
+        // An embedded Packages/<id> directory needs no manifest entry; Unity
+        // still loads it, so it is a valid install.
+        embedded: packagePath === embedded,
+      };
     }
   }
 
@@ -171,11 +212,17 @@ async function resolvePackageInfo(
     : declared && /^\d+\.\d+\.\d+/.test(declared)
       ? declared
       : null;
-  return { id, declared, resolvedVersion, packagePath: null };
+  return {
+    id,
+    declared,
+    resolvedVersion,
+    packagePath: null,
+    embedded: false,
+  };
 }
 
 function checkRequiredPackage(info: PackageInfo, checkId: string): DoctorCheck {
-  if (!info.declared) {
+  if (!info.declared && !info.embedded) {
     return fail(
       checkId,
       `${info.id} is not declared in Packages/manifest.json.`,

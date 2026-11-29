@@ -59,15 +59,27 @@ export interface BridgeToolsInventory {
 
 export class BridgeToolsCache {
   private entry: { inventory: BridgeToolsInventory; asOfMs: number } | null = null;
+  /**
+   * A failed fetch used to leave nothing behind, so every caller retried a
+   * 5 s HTTP wait (tools/list is called constantly). Remember the failure for
+   * the same TTL window and serve the last known inventory instead.
+   */
+  private failedAtMs: number | null = null;
 
   /** Store a freshly-fetched inventory with the current timestamp. */
   record(inventory: BridgeToolsInventory): void {
+    this.failedAtMs = null;
     this.entry = {
       // Shallow-clone the Set so a caller mutating its own copy cannot poison
       // the cache; groups is left as-is (callers do not mutate it).
       inventory: { tools: new Set(inventory.tools), groups: inventory.groups },
       asOfMs: Date.now(),
     };
+  }
+
+  /** Remember that the bridge did not answer, for one TTL window. */
+  recordFailure(): void {
+    this.failedAtMs = Date.now();
   }
 
   /**
@@ -78,11 +90,20 @@ export class BridgeToolsCache {
    * is deterministic (does not race the clock on a fast machine).
    */
   get(ttlMs: number = readBridgeToolsTtlMs()): BridgeToolsInventory | null {
-    if (ttlMs <= 0) return null;
+    if (ttlMs <= 0) {
+      this.failedAtMs = null;
+      return null;
+    }
     const e = this.entry;
     if (e === null) return null;
     if (Date.now() - e.asOfMs > ttlMs) return null;
     return e.inventory;
+  }
+
+  /** True when a recent fetch failed and the TTL has not elapsed yet. */
+  recentlyFailed(ttlMs: number = readBridgeToolsTtlMs()): boolean {
+    if (ttlMs <= 0 || this.failedAtMs === null) return false;
+    return Date.now() - this.failedAtMs <= ttlMs;
   }
 
   /**
@@ -92,5 +113,6 @@ export class BridgeToolsCache {
    */
   invalidate(): void {
     this.entry = null;
+    this.failedAtMs = null;
   }
 }

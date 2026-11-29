@@ -2235,8 +2235,13 @@ export class LiveClient implements Router {
   async listBridgeTools(): Promise<BridgeToolsInventory | null> {
     const cached = this.bridgeToolsCache.get();
     if (cached !== null) return cached;
-    const fresh = await this.fetchBridgeToolsNow();
+    // Serving tools/list must not stall on a busy editor. One short attempt,
+    // then a TTL-long quiet period, is enough for the project-defined tool
+    // surface (the built-in catalog is local and unaffected).
+    if (this.bridgeToolsCache.recentlyFailed()) return null;
+    const fresh = await this.fetchBridgeToolsNow(800);
     if (fresh !== null) this.bridgeToolsCache.record(fresh);
+    else this.bridgeToolsCache.recordFailure();
     return fresh;
   }
 
@@ -2247,12 +2252,12 @@ export class LiveClient implements Router {
    * the delta the detector is built around). Also the underlying fetch for
    * {@link listBridgeTools} when the cache is empty/expired.
    */
-  private async fetchBridgeToolsNow(): Promise<BridgeToolsInventory | null> {
+  private async fetchBridgeToolsNow(timeoutMs = 5_000): Promise<BridgeToolsInventory | null> {
     try {
       const res = await this.fetchWithTimeout(
         "/tools",
         { method: "GET" },
-        5_000,
+        timeoutMs,
       );
       if (!res.ok) return null;
       const body = (await res.json()) as {

@@ -3717,11 +3717,12 @@ export class ToolRouter implements Router {
         label,
       );
       return sourceResult({
-        status: "captured",
+        status: result.isError === true ? "captured_error" : "captured",
         output: metadata,
+        targetIsError: result.isError === true,
         nextStep:
           "Call unity_open_mcp_output_read with this id and a bounded chunk.",
-      }, "local");
+      }, "local", result.isError === true);
     } catch (error) {
       return localError(
         "output_capture_failed",

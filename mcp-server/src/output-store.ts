@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 const OUTPUT_DIRECTORY = "Library/SeokhUnityOpenMCP/Outputs";
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_OUTPUT_ENTRIES = 200;
+const MAX_OUTPUT_TOTAL_BYTES = 512 * 1024 * 1024;
 const DEFAULT_READ_CHARS = 32_768;
 const MAX_READ_CHARS = 131_072;
 const OUTPUT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f-]{27}$/;
@@ -92,6 +94,7 @@ export class OutputStore {
       await rm(this.dataPath(id), { force: true });
       throw error;
     }
+    await this.prune();
     return metadata;
   }
 
@@ -142,13 +145,64 @@ export class OutputStore {
 
   async delete(id: string): Promise<boolean> {
     validateOutputId(id);
-    const metadata = await this.readMetadata(id);
-    if (!metadata) return false;
+    // The data and metadata files are written separately, so either one can
+    // be left behind by a crash. Delete both and report whether anything was
+    // actually there, instead of refusing when metadata is missing.
+    const [hadData, hadMetadata] = await Promise.all([
+      this.exists(this.dataPath(id)),
+      this.exists(this.metadataPath(id)),
+    ]);
+    if (!hadData && !hadMetadata) return false;
     await Promise.all([
       rm(this.dataPath(id), { force: true }),
       rm(this.metadataPath(id), { force: true }),
     ]);
     return true;
+  }
+
+  private async exists(path: string): Promise<boolean> {
+    try {
+      await access(path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Captures are unbounded otherwise: a long session keeps every result on
+  // disk forever. Keep the newest entries within a total size budget.
+  private async prune(): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(this.directory);
+    } catch {
+      return;
+    }
+    const metadata = (
+      await Promise.all(
+        names
+          .filter((name) => name.endsWith(".meta.json"))
+          .map((name) => this.readMetadata(name.slice(0, -10))),
+      )
+    ).filter((item): item is OutputMetadata => item !== null);
+    metadata.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+
+    let totalBytes = 0;
+    const drop: string[] = [];
+    for (let index = 0; index < metadata.length; index++) {
+      const item = metadata[index]!;
+      totalBytes += item.byteLength;
+      if (index < MAX_OUTPUT_ENTRIES && totalBytes <= MAX_OUTPUT_TOTAL_BYTES) continue;
+      drop.push(item.id);
+    }
+    await Promise.all(
+      drop.map((id) =>
+        Promise.all([
+          rm(this.dataPath(id), { force: true }),
+          rm(this.metadataPath(id), { force: true }),
+        ]),
+      ),
+    );
   }
 
   private async readMetadata(id: string): Promise<OutputMetadata | null> {
