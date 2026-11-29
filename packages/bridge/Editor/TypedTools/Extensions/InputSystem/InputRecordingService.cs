@@ -197,9 +197,13 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             var trace = activeTrace;
             var id = activeRecordingId;
             var path = FullPath(id);
+            long eventCount;
             try
             {
                 trace.Disable();
+                // Read the count while the trace is alive; Dispose() runs in
+                // the finally below and owns the native buffer.
+                eventCount = trace.eventCount;
                 Directory.CreateDirectory(FullDirectory());
                 trace.WriteTo(path);
             }
@@ -222,7 +226,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             return InputSystemJson.Ok(
                 "\"recordingId\":" + InputSystemJson.Esc(id)
                 + ",\"path\":" + InputSystemJson.Esc(RelativePath(id + ".inputtrace"))
-                + ",\"eventCount\":" + trace.eventCount
+                + ",\"eventCount\":" + eventCount.ToString(CultureInfo.InvariantCulture)
                 + ",\"bytes\":" + (bytes?.ToString(CultureInfo.InvariantCulture) ?? "null")
                 + ",\"autoStopped\":" + (autoStopped ? "true" : "false"));
         }

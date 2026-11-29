@@ -47,6 +47,9 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             public int NextIndex;
             public bool Cancelled;
             public string Error;
+            // Controls this sequence pressed, or was created to release (the
+            // hold_seconds release). Cancelling or failing must let them go.
+            public readonly HashSet<InputControl> Owned = new();
             public bool Finished => Cancelled || Error != null || NextIndex >= Events.Length;
         }
 
@@ -101,6 +104,9 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     }
                 }, out sequenceId, out code))
                     return InputSystemJson.Error(code, "Too many input sequences are running.");
+                // The press happened here, but the release lives in this
+                // sequence; cancelling it must not strand the pressed control.
+                Sequences[Sequences.Count - 1].Owned.Add(control);
             }
 
             var sb = new StringBuilder(160);
@@ -155,6 +161,7 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                 return InputSystemJson.Error("input_sequence_not_found",
                     $"No input sequence named '{sequenceId}'.");
             sequence.Cancelled = true;
+            ReleaseOwned(sequence);
             return InputSystemJson.Ok("\"sequenceId\":" + InputSystemJson.Esc(sequenceId)
                 + ",\"cancelled\":true");
         }
@@ -314,7 +321,13 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                 {
                     sequence.Error = code ?? "input_sequence_failed";
                     LastError = sequence.Error + " at '" + item.control_path + "'";
+                    // A sequence that dies halfway keeps whatever it already
+                    // pressed; let those controls go now.
+                    ReleaseOwned(sequence);
+                    continue;
                 }
+                if (!IsZeroValue(control, item.value_json))
+                    sequence.Owned.Add(control);
             }
             TrimHistory();
         }
@@ -344,13 +357,52 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     error = "input_control_type_unsupported";
                     return false;
                 }
-                HeldControls[control] = ZeroJson(control);
+                // Track only controls that are actually held. Recording the
+                // zero value too made heldControlCount grow to every control
+                // ever touched and re-queued zeros that were already released.
+                if (IsZero(value)) HeldControls.Remove(control);
+                else HeldControls[control] = ZeroJson(control);
                 return true;
             }
             catch
             {
                 error = "input_event_queue_failed";
                 return false;
+            }
+        }
+
+        private static bool IsZeroValue(InputControl control, string json)
+        {
+            return TryParseValue(control, json, out var value) && IsZero(value);
+        }
+
+        private static bool IsZero(object value)
+        {
+            switch (value)
+            {
+                case float number: return number == 0f;
+                case int integer: return integer == 0;
+                case Vector2 vector2: return vector2 == Vector2.zero;
+                case Vector3 vector3: return vector3 == Vector3.zero;
+                case Quaternion quaternion:
+                    return quaternion.x == 0f && quaternion.y == 0f
+                        && quaternion.z == 0f && quaternion.w == 0f;
+                default: return false;
+            }
+        }
+
+        // Let go of the controls this sequence is responsible for, unless
+        // another live sequence still owns one of them.
+        private static void ReleaseOwned(RuntimeSequence sequence)
+        {
+            foreach (var control in sequence.Owned)
+            {
+                if (control?.device?.added != true) continue;
+                if (!HeldControls.ContainsKey(control)) continue;
+                var otherOwner = Sequences.Any(other =>
+                    other != sequence && !other.Finished && other.Owned.Contains(control));
+                if (otherOwner) continue;
+                TryQueue(control, ZeroJson(control), out _);
             }
         }
 
@@ -418,13 +470,15 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
         {
             // Release before cancelling: the zero event for a hold_seconds send
             // lives in a scheduled sequence, and cancelling first would strand
-            // the control in its pressed state.
-            foreach (var held in HeldControls)
-            {
-                if (held.Key == null || held.Key.device?.added != true) continue;
-                TryQueue(held.Key, held.Value, out _);
-            }
+            // the control in its pressed state. Iterate a copy: queueing the
+            // zero value removes the entry from the dictionary.
+            var held = HeldControls.ToArray();
             HeldControls.Clear();
+            foreach (var item in held)
+            {
+                if (item.Key == null || item.Key.device?.added != true) continue;
+                TryQueue(item.Key, item.Value, out _);
+            }
             LastError = null;
             WasPaused = false;
 
