@@ -115,7 +115,7 @@ namespace UnityOpenMcpBridge.Tests.Extensions.VFXExt
                 ",\"property\":\"loopCount\",\"value_json\":\"1\""));
 
             var summary = AssertOk(Dispatch("unity_open_mcp_vfx_open",
-                "\"asset_path\":" + Json(graphPath)).Output);
+                "\"asset_path\":" + Json(graphPath) + ",\"window\":\"none\"").Output);
             StringAssert.Contains("\"graphModel\"", summary);
             // The settings map is the read path that pairs with the write above.
             StringAssert.Contains("\"settings\":{", summary);

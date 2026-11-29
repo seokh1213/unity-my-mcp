@@ -3,6 +3,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -42,6 +43,11 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                 var create = utility?.GetMethod("CreateNewAsset", StaticFlags, null,
                     new[] { typeof(string) }, null);
                 if (create == null) return Fail("vfx_create_api_unavailable", out error);
+                // CreateNewAsset writes the file directly, so a missing folder
+                // throws DirectoryNotFoundException instead of failing cleanly.
+                var directory = Path.GetDirectoryName(assetPath);
+                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                    Directory.CreateDirectory(directory);
                 if (create.Invoke(null, new object[] { assetPath }) == null)
                     return Fail("vfx_create_failed", out error);
                 AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceUpdate);
@@ -106,13 +112,32 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
             error = null;
             try
             {
-                graph.GetType().GetMethod("UpdateSubAssets", InstanceFlags)
-                    ?.Invoke(graph, null);
-                resource.GetType().GetMethod("WriteAsset", InstanceFlags)
-                    ?.Invoke(resource, null);
-                if (graph is Object graphObject) EditorUtility.SetDirty(graphObject);
-                if (resource is Object resourceObject) EditorUtility.SetDirty(resourceObject);
-                AssetDatabase.SaveAssets();
+                // Both calls are reflection targets. Missing them used to be
+                // silently skipped, which reported a save that never happened.
+                var update = graph.GetType().GetMethod("UpdateSubAssets", InstanceFlags);
+                var write = resource.GetType().GetMethod("WriteAsset", InstanceFlags);
+                if (update == null || write == null)
+                    return Fail("vfx_save_api_unavailable", out error);
+
+                update.Invoke(graph, null);
+                write.Invoke(resource, null);
+
+                // Save the two objects this write touched. AssetDatabase.SaveAssets()
+                // flushes every dirty asset in the project, so an unrelated scene
+                // or material the user was editing would be committed by a VFX save.
+                if (graph is Object graphAsset)
+                {
+                    EditorUtility.SetDirty(graphAsset);
+                    AssetDatabase.SaveAssetIfDirty(graphAsset);
+                }
+                if (resource is Object resourceObject)
+                {
+                    EditorUtility.SetDirty(resourceObject);
+                    AssetDatabase.SaveAssetIfDirty(resourceObject);
+                }
+                if (!File.Exists(assetPath)
+                    || AssetDatabase.LoadAssetAtPath<Object>(assetPath) == null)
+                    return Fail("vfx_save_failed", out error);
                 return true;
             }
             catch (Exception exception)

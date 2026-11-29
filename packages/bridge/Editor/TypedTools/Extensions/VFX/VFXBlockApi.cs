@@ -127,12 +127,27 @@ namespace UnityOpenMcpBridge.Extensions.VFXExt
                     string.Equals(ReadName(candidate), inputName,
                         StringComparison.OrdinalIgnoreCase));
                 if (slot == null) return VFXGraphAccess.Fail("vfx_input_not_found", out error);
+
+                // A slot fed by an edge takes its value from the link; the
+                // setter swallows that write, so refuse instead of reporting
+                // an applied change that never took effect.
+                var linked = VFXGraphAccess.FindProperty(slot.GetType(), "LinkedSlots")
+                    ?.GetValue(slot) as IEnumerable;
+                if (linked != null && linked.Cast<object>().Any())
+                    return VFXGraphAccess.Fail("vfx_input_linked", out error);
+
                 var valueProperty = VFXGraphAccess.FindProperty(slot.GetType(), "value");
                 var current = valueProperty?.GetValue(slot);
                 var targetType = current?.GetType() ?? ReadSlotValueType(slot);
                 if (!VFXGraphAccess.TryParseValue(valueJson, targetType, out var parsed))
                     return VFXGraphAccess.Fail("vfx_value_type_unsupported", out error);
                 valueProperty.SetValue(slot, parsed);
+
+                // VFXSlot.value swallows conversion failures and only logs, so
+                // success is decided by reading the value back.
+                if (!Equals(valueProperty.GetValue(slot), parsed))
+                    return VFXGraphAccess.Fail("vfx_block_input_set_failed", out error);
+
                 valueType = targetType.FullName;
                 return VFXGraphAccess.TrySave(assetPath, resource, graph, out error);
             }
