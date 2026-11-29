@@ -116,8 +116,15 @@ namespace UnityOpenMcpBridge.ObjectRefs
             {
                 attempts.Add($"instanceId={reference.InstanceId}");
                 var byInstance = InstanceId.ToObject(reference.InstanceId);
-                if (byInstance != null) return byInstance;
+                if (Matches(byInstance, targetType)) return byInstance;
             }
+
+            // GUID + local file id is the most precise locator: it names one
+            // sub-asset, while a global id can resolve to the main asset. Try
+            // it before the global id so an atlas sprite comes back as the
+            // sprite rather than its texture.
+            var byGuid = ResolveGuid(reference, targetType, attempts);
+            if (byGuid != null) return byGuid;
 
             if (!string.IsNullOrEmpty(reference.GlobalId))
             {
@@ -125,7 +132,7 @@ namespace UnityOpenMcpBridge.ObjectRefs
                 if (GlobalObjectId.TryParse(reference.GlobalId, out var globalId))
                 {
                     var byGlobal = GlobalObjectId.GlobalObjectIdentifierToObjectSlow(globalId);
-                    if (byGlobal != null) return byGlobal;
+                    if (Matches(byGlobal, targetType)) return byGlobal;
                 }
             }
 
@@ -139,7 +146,16 @@ namespace UnityOpenMcpBridge.ObjectRefs
                 }
             }
 
-            return ResolveGuid(reference, targetType, attempts);
+            return null;
+        }
+
+        // A locator that resolves a different type means the handle is stale or
+        // describes a sub-asset; falling through to the next locator beats
+        // returning the wrong object.
+        private static bool Matches(UnityEngine.Object candidate, Type targetType)
+        {
+            if (candidate == null) return false;
+            return targetType == null || targetType.IsInstanceOfType(candidate);
         }
 
         private static UnityEngine.Object ResolveGuid(

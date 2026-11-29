@@ -72,10 +72,14 @@ namespace UnityOpenMcpBridge.ObjectRefs
             }
 
             // Global object id — survives reload for persistent and editor
-            // objects without an asset path (scene objects included).
-            var globalId = GlobalObjectId.GetGlobalObjectIdSlow(obj).ToString();
-            if (!string.IsNullOrEmpty(globalId))
-                sb.Append(",\"").Append(GlobalIdKey).Append("\":\"").Append(Escape(globalId)).Append('"');
+            // objects without an asset path (scene objects included). The Null
+            // identifier stringifies to a non-empty "GlobalObjectId {...}" blob,
+            // so test the identifier type instead of the string. The enum type
+            // is internal, hence reflection.
+            var globalId = GlobalObjectId.GetGlobalObjectIdSlow(obj);
+            if (!IsNullGlobalId(globalId))
+                sb.Append(",\"").Append(GlobalIdKey).Append("\":\"")
+                    .Append(Escape(globalId.ToString())).Append('"');
 
             // GameObject / Component hierarchy locators — survive domain reload.
             if (obj is GameObject go)
@@ -190,6 +194,24 @@ namespace UnityOpenMcpBridge.ObjectRefs
             if (!(value is string s)) return false;
             var trimmed = s.TrimStart();
             return trimmed.StartsWith("{") && trimmed.Contains(ObjectIdKey);
+        }
+
+        private static bool IsNullGlobalId(GlobalObjectId globalId)
+        {
+            try
+            {
+                var property = typeof(GlobalObjectId).GetProperty(
+                    "identifierType",
+                    System.Reflection.BindingFlags.Public
+                    | System.Reflection.BindingFlags.NonPublic
+                    | System.Reflection.BindingFlags.Instance);
+                var value = property?.GetValue(globalId);
+                return value == null || value.ToString() == "Null";
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static string GetHierarchyPath(GameObject go)
