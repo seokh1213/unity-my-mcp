@@ -23,6 +23,7 @@ namespace UnityOpenMcpBridge
         {
             if (string.IsNullOrWhiteSpace(kind))
                 throw new ArgumentException("Job kind is required.", nameof(kind));
+            BridgeJobRegistry.EnsureScanned();
             if (!BridgeJobRegistry.TryGet(kind, out _))
                 throw new ArgumentException(
                     $"No [BridgeJobHandler] is registered for kind '{kind}'.", nameof(kind));

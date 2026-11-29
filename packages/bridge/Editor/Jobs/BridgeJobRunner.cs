@@ -7,10 +7,12 @@ namespace UnityOpenMcpBridge
 {
     internal static class BridgeJobRunner
     {
-        // Incremented per invocation. A job that keeps yielding Continue is
-        // legitimate, so the cap only catches a pathological restart loop (a
-        // domain reload inside a synchronous handler, repeatedly).
-        private const int MaximumAttempts = 1000;
+        // Incremented on every invocation, including a Continue that the
+        // handler reports as normal progress. A real long-running job can tick
+        // thousands of times, so the cap is set high enough that only a
+        // pathological restart loop (a domain reload inside every step) can
+        // reach it.
+        private const int MaximumAttempts = 100000;
         private static double _nextPollAt;
 
         [InitializeOnLoadMethod]

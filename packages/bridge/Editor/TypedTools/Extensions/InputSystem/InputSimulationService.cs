@@ -80,6 +80,11 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
                     $"hold_seconds must be in 0..{MaximumDurationSeconds}.");
             if (!TryResolveControl(controlPath, out var control, out var code))
                 return InputSystemJson.Error(code, $"Could not resolve '{controlPath}'.");
+            // The capacity check runs before the press is queued: failing after
+            // the queue would leave the control held with no scheduled release.
+            if (holdSeconds > 0 && SequenceLimitReached())
+                return InputSystemJson.Error("input_sequence_limit",
+                    "Too many input sequences are running; wait or cancel one.");
             if (!TryQueue(control, valueJson, out code))
                 return InputSystemJson.Error(code, $"Unsupported value for '{controlPath}'.");
 
@@ -238,12 +243,17 @@ namespace UnityOpenMcpBridge.Extensions.InputSystemExt
             }
         }
 
+        private static bool SequenceLimitReached()
+        {
+            return Sequences.Count(item => !item.Finished) >= MaximumLiveSequences;
+        }
+
         private static bool TrySchedule(
             SequenceEvent[] events, out string id, out string error)
         {
             id = null;
             error = null;
-            if (Sequences.Count(item => !item.Finished) >= MaximumLiveSequences)
+            if (SequenceLimitReached())
             {
                 error = "input_sequence_limit";
                 return false;

@@ -43,6 +43,19 @@ namespace UnityOpenMcpBridge.Tests
             StringAssert.Contains("normalized", error);
         }
 
+        [TestCase("Assets\\VFX\\Foo.vfx")]
+        [TestCase(" Assets/VFX/Foo.vfx")]
+        [TestCase("Assets/VFX/Foo.vfx ")]
+        public void TryNormalize_RejectsInputTheCallerWouldReuseVerbatim(string input)
+        {
+            // Trimming or slash-flipping here would validate one path and let
+            // the caller write another.
+            Assert.That(
+                AssetWritePath.TryNormalize(input, ".vfx", out var normalized, out _),
+                Is.False, "expected refusal for '" + input + "'");
+            Assert.IsNull(normalized);
+        }
+
         [Test]
         public void TryNormalize_RejectsWrongExtension()
         {

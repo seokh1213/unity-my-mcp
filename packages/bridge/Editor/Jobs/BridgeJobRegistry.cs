@@ -48,6 +48,15 @@ namespace UnityOpenMcpBridge
             return Handlers.TryGetValue(kind, out entry);
         }
 
+        // Enqueue can run before the registry's own [InitializeOnLoad] scan
+        // (a project handler enqueuing from its own init). Scan only when
+        // nothing was ever registered, so a deliberate test-assembly scan is
+        // not overwritten.
+        internal static void EnsureScanned()
+        {
+            if (Handlers.Count == 0) Scan();
+        }
+
         private static void ScanAssembly(Assembly assembly)
         {
             foreach (var type in assembly.GetTypes())

@@ -66,9 +66,10 @@ namespace UnityOpenMcpBridge.ObjectRefs
 
             // Callers keep using the string they passed after validation, so
             // accepted input must already be canonical (no "." or empty
-            // segments, no backslashes). Otherwise the write would land at a
-            // different path than the one that was checked.
-            if (!string.Equals(candidate, raw, StringComparison.Ordinal))
+            // segments, no backslashes, no surrounding spaces). Otherwise the
+            // write would land at a different path than the one that was
+            // checked.
+            if (!string.Equals(candidate, input, StringComparison.Ordinal))
             {
                 error = $"asset_path must be a normalized path; use '{candidate}'.";
                 return false;
