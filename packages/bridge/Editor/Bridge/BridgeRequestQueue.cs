@@ -80,6 +80,7 @@ namespace UnityOpenMcpBridge
         // work off the main thread and posts a single coalesced drain to the
         // captured SynchronizationContext, so dispatch resumes without a frame.
         private static BridgeMainThreadPump _mainThreadPump;
+        private static SynchronizationContext _mainThreadContext;
 
         [InitializeOnLoadMethod]
         private static void Initialize()
@@ -88,13 +89,21 @@ namespace UnityOpenMcpBridge
             EditorApplication.update += ProcessQueue;
             AssemblyReloadEvents.beforeAssemblyReload -= DisposeMainThreadPump;
             AssemblyReloadEvents.beforeAssemblyReload += DisposeMainThreadPump;
-            _mainThreadPump?.Dispose();
+            _mainThreadContext = SynchronizationContext.Current;
+            RestartMainThreadPump();
+            _initialized = true;
+        }
+
+        // Kept separate from Initialize so BridgeHttpServer.Start can re-arm the
+        // pump after a Stop in the same domain (Initialize runs once per load).
+        internal static void RestartMainThreadPump()
+        {
+            if (_mainThreadPump != null) return;
             _mainThreadPump = new BridgeMainThreadPump(
                 HasPendingRequests,
                 ProcessQueue,
-                SynchronizationContext.Current);
+                _mainThreadContext);
             _mainThreadPump.Start();
-            _initialized = true;
         }
 
         private static bool HasPendingRequests()
@@ -162,6 +171,9 @@ namespace UnityOpenMcpBridge
                 _agentOrder.Clear();
                 _rrCursor = 0;
             }
+            // A stopped bridge must not keep a 100 ms timer for the rest of the
+            // editor session.
+            DisposeMainThreadPump();
         }
 
         /// Enqueue a request and return a task the worker thread awaits. The

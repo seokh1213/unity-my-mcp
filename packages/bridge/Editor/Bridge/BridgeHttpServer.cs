@@ -251,6 +251,11 @@ namespace UnityOpenMcpBridge
             LastStartError = null;
             if (_running) return;
 
+            // A Stop (or a reload) disposes the off-frame drain; starting the
+            // bridge again in the same domain must re-arm it or queued requests
+            // stall while the Editor is unfocused.
+            BridgeRequestQueue.RestartMainThreadPump();
+
             // M14 T5.4 — resolve the bind address through the policy. Remote
             // (0.0.0.0) is refused unless authMode is "required". The decision
             // is made BEFORE touching HttpListener so a misconfigured project
